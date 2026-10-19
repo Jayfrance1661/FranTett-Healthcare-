@@ -6504,7 +6504,7 @@ button.ft-nav-link {
                     Pay with Stripe
                 </button>
 
-                <button type="button" onclick="startMtnMomoPayment()">
+                <button type="button" id="mtnMomoPayButton" onclick="startMtnMomoPayment()">
                     Pay with MTN MoMo
                 </button>
             </div>
@@ -9350,7 +9350,20 @@ async function startStripePayment() {
     }
 }
 
+window.mtnMomoPaymentSubmissionInProgress = false;
+
+function setMtnMomoPaymentSubmissionLock(locked) {
+    window.mtnMomoPaymentSubmissionInProgress = locked;
+    const button = document.getElementById("mtnMomoPayButton");
+    if (button) {
+        button.disabled = locked;
+        button.setAttribute("aria-disabled", String(locked));
+        button.style.opacity = locked ? "0.65" : "";
+        button.style.cursor = locked ? "not-allowed" : "";
+    }
+}
 async function startMtnMomoPayment() {
+    if (window.mtnMomoPaymentSubmissionInProgress) return;
 
     const amountInput =
         document.getElementById("paymentAmount");
@@ -9386,11 +9399,15 @@ async function startMtnMomoPayment() {
     }
 
 
-    if (!Number.isFinite(amount) || amount <= 0) {
+    if (
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        Math.abs(amount - Math.round(amount * 100) / 100) > 1e-8
+    ) {
 
         if (message) {
             message.innerHTML =
-                '<span style="color:#dc3545;">Please enter a valid payment amount.</span>';
+                '<span style="color:#dc3545;">Please enter a payment amount greater than zero with no more than two decimal places.</span>';
         }
 
         return;
@@ -9435,6 +9452,7 @@ async function startMtnMomoPayment() {
     }
 
 
+    setMtnMomoPaymentSubmissionLock(true);
     try {
 
         if (message) {
@@ -9462,8 +9480,7 @@ async function startMtnMomoPayment() {
                         amount:
                             amount,
 
-                        currency:
-                            "EUR",
+                        currency: "GHS",
 
                         payment_method:
                             "mobile_money",
@@ -9483,8 +9500,24 @@ async function startMtnMomoPayment() {
         const data =
             await response.json();
 
+        const paymentId =
+            data.payment?.id ||
+            data.payment_id;
 
         if (!response.ok) {
+            if (data.outcome_uncertain === true && paymentId) {
+                if (message) {
+                    message.innerHTML =
+                        '<span style="color:#0d6efd;">MTN MoMo response is uncertain. Checking payment status. Please do not retry while we verify it...</span>';
+                }
+
+                await checkMtnMomoPaymentStatus(paymentId);
+                return;
+            }
+
+            if (data.outcome_uncertain !== true) {
+                setMtnMomoPaymentSubmissionLock(false);
+            }
 
             throw new Error(
                 data.error ||
@@ -9492,11 +9525,6 @@ async function startMtnMomoPayment() {
                 "Unable to create MTN MoMo payment."
             );
         }
-
-
-        const paymentId =
-            data.payment?.id ||
-            data.payment_id;
 
 
         if (!paymentId) {
@@ -9585,6 +9613,7 @@ async function checkMtnMomoPaymentStatus(paymentId) {
 
 
         if (mtnStatus === "SUCCESSFUL") {
+            setMtnMomoPaymentSubmissionLock(false);
 
             if (message) {
                 message.innerHTML =
@@ -9600,6 +9629,7 @@ async function checkMtnMomoPaymentStatus(paymentId) {
 
 
         if (mtnStatus === "FAILED") {
+            setMtnMomoPaymentSubmissionLock(false);
 
             if (message) {
                 message.innerHTML =
@@ -9634,7 +9664,7 @@ async function checkMtnMomoPaymentStatus(paymentId) {
 
         if (message) {
             message.innerHTML =
-                `<span style="color:#dc3545;">${error.message}</span>`;
+                `<span style="color:#dc3545;">${error.message} Payment status could not be verified. Do not submit another payment request until the existing payment is checked.</span>`;
         }
     }
 }
