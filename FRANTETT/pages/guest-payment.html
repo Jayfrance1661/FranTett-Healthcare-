@@ -1,0 +1,419 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0b6b53">
+    <title>Complete Your Payment | FranTett Healthcare</title>
+    <style>
+        :root {
+            color-scheme: light;
+            font-family: Arial, Helvetica, sans-serif;
+            color: #20312d;
+            background: #f4f8f6;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; }
+        .header {
+            background: #0b6b53;
+            color: white;
+            padding: 22px 18px;
+            text-align: center;
+        }
+        .brand { font-size: 23px; font-weight: 700; letter-spacing: .2px; }
+        .tagline { margin-top: 5px; font-size: 13px; opacity: .9; }
+        main {
+            width: min(100% - 28px, 560px);
+            margin: 34px auto;
+        }
+        .card {
+            background: white;
+            border: 1px solid #e1ebe6;
+            border-radius: 14px;
+            padding: 25px;
+            box-shadow: 0 8px 28px rgba(20, 60, 45, .07);
+        }
+        h1 { margin: 0 0 8px; font-size: 25px; color: #164b3c; }
+        .intro { margin: 0 0 23px; color: #63736d; line-height: 1.55; }
+        .amount-panel {
+            background: #eff8f3;
+            border-radius: 10px;
+            padding: 18px;
+            margin: 18px 0;
+        }
+        .amount-label { color: #5e7068; font-size: 13px; }
+        .amount { font-size: 32px; font-weight: 700; color: #0b6b53; margin-top: 5px; }
+        .details { margin: 18px 0; }
+        .detail-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 14px;
+            padding: 12px 0;
+            border-bottom: 1px solid #edf1ef;
+            font-size: 14px;
+        }
+        .detail-row span:first-child { color: #6a7973; }
+        .detail-row strong { text-align: right; overflow-wrap: anywhere; }
+        .section {
+            border-top: 1px solid #e8eeeb;
+            margin-top: 22px;
+            padding-top: 20px;
+        }
+        h2 { font-size: 18px; margin: 0 0 12px; color: #164b3c; }
+        label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+        input {
+            width: 100%;
+            min-height: 48px;
+            border: 1px solid #cbd8d1;
+            border-radius: 8px;
+            padding: 12px;
+            font: inherit;
+            font-size: 16px;
+        }
+        input:focus { outline: 2px solid #70b99d; border-color: #0b6b53; }
+        .hint { color: #687971; font-size: 13px; line-height: 1.5; margin: 8px 0 15px; }
+        button {
+            width: 100%;
+            min-height: 48px;
+            border: 0;
+            border-radius: 8px;
+            padding: 12px 16px;
+            background: #0b6b53;
+            color: white;
+            font: inherit;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        button.secondary { background: #eaf3ef; color: #155540; border: 1px solid #cbded4; }
+        button:disabled { opacity: .55; cursor: not-allowed; }
+        .button-stack { display: grid; gap: 10px; }
+        .notice {
+            display: none;
+            padding: 13px 14px;
+            border-radius: 8px;
+            margin: 16px 0;
+            font-size: 14px;
+            line-height: 1.5;
+            overflow-wrap: anywhere;
+        }
+        .notice.info { display: block; background: #edf5fb; color: #244e6b; }
+        .notice.error { display: block; background: #fff0ef; color: #8b2924; }
+        .notice.success { display: block; background: #eaf7ef; color: #1d633c; }
+        .notice.warning { display: block; background: #fff7e8; color: #76521a; }
+        .footer { text-align: center; color: #74827c; font-size: 12px; margin: 18px 0 28px; line-height: 1.5; }
+        .footer a { color: #0b6b53; }
+        [hidden] { display: none !important; }
+        @media (max-width: 480px) {
+            main { margin: 18px auto; }
+            .card { padding: 19px; }
+            h1 { font-size: 22px; }
+        }
+    </style>
+</head>
+<body>
+    <header class="header">
+        <div class="brand">FranTett Healthcare</div>
+        <div class="tagline">Your Health, Our Priority</div>
+    </header>
+
+    <main>
+        <section class="card">
+            <h1>Complete Your Payment</h1>
+            <p class="intro">Review your appointment payment details below. Choose the available payment method to continue securely.</p>
+
+            <div id="notice" class="notice info" role="status" aria-live="polite">Loading your payment details...</div>
+
+            <div id="paymentContent" hidden>
+                <div class="amount-panel">
+                    <div class="amount-label">Amount due</div>
+                    <div class="amount" id="amount">—</div>
+                </div>
+
+                <div class="details">
+                    <div class="detail-row">
+                        <span>Payment method</span>
+                        <strong id="provider">—</strong>
+                    </div>
+                    <div class="detail-row">
+                        <span>Payment status</span>
+                        <strong id="paymentStatus">—</strong>
+                    </div>
+                    <div class="detail-row" id="maskedPhoneRow" hidden>
+                        <span>Patient phone on file</span>
+                        <strong id="maskedPhone">—</strong>
+                    </div>
+                </div>
+
+                <section id="mtnSection" class="section" hidden>
+                    <h2>Pay with MTN MoMo</h2>
+                    <label for="payerPhone">MTN Ghana mobile number</label>
+                    <input id="payerPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0241234567" maxlength="20">
+                    <p class="hint">Enter the number that should receive the MTN MoMo payment approval prompt. Confirm that the number is correct before continuing.</p>
+                    <div class="button-stack">
+                        <button id="mtnPayButton" type="button">Request MTN MoMo Payment</button>
+                        <button id="mtnStatusButton" class="secondary" type="button" hidden>Check Payment Status</button>
+                    </div>
+                </section>
+
+                <section id="stripeSection" class="section" hidden>
+                    <h2>Pay securely by card</h2>
+                    <p class="hint">You will be redirected to Stripe's secure checkout page. Your payment will be verified by FranTett Healthcare when you return.</p>
+                    <button id="stripePayButton" type="button">Continue to Secure Checkout</button>
+                </section>
+            </div>
+        </section>
+
+        <div class="footer">
+            FranTett Healthcare · Your Health, Our Priority<br>
+            If you need help with this payment, please contact the healthcare provider.
+        </div>
+    </main>
+
+    <script>
+    (() => {
+        "use strict";
+
+        const isLiveServer = window.location.port === "5500";
+        const apiBase = isLiveServer
+            ? `https://${window.location.hostname}:3000`
+            : `${window.location.protocol}//${window.location.host}`;
+
+        const token = new URLSearchParams(window.location.search).get("token") || "";
+        const notice = document.getElementById("notice");
+        const paymentContent = document.getElementById("paymentContent");
+        const mtnSection = document.getElementById("mtnSection");
+        const stripeSection = document.getElementById("stripeSection");
+        const mtnPayButton = document.getElementById("mtnPayButton");
+        const mtnStatusButton = document.getElementById("mtnStatusButton");
+        const stripePayButton = document.getElementById("stripePayButton");
+
+        let paymentProvider = "";
+        let mtnRequestAttempted = false;
+        let statusCheckInProgress = false;
+
+        function showNotice(message, type = "info") {
+            notice.textContent = message;
+            notice.className = `notice ${type}`;
+        }
+
+        function formatAmount(amount, currency) {
+            const numericAmount = Number(amount);
+            if (!Number.isFinite(numericAmount)) return `${amount} ${currency}`;
+            try {
+                return new Intl.NumberFormat(undefined, {
+                    style: "currency",
+                    currency: String(currency).toUpperCase()
+                }).format(numericAmount);
+            } catch {
+                return `${numericAmount.toFixed(2)} ${currency}`;
+            }
+        }
+
+        async function readJson(response) {
+            let data;
+            try {
+                data = await response.json();
+            } catch {
+                throw new Error("The server returned an unreadable response. Please try again later.");
+            }
+            if (!response.ok) {
+                const error = new Error(data.error || `Request failed (${response.status}).`);
+                error.status = response.status;
+                error.data = data;
+                throw error;
+            }
+            return data;
+        }
+
+        async function loadPayment() {
+            if (!/^[a-f0-9]{64}$/i.test(token)) {
+                showNotice("This payment link is missing or invalid. Please return to your appointment confirmation or contact support.", "error");
+                return;
+            }
+
+            try {
+                const response = await fetch(
+                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}`,
+                    { method: "GET", headers: { "Accept": "application/json" } }
+                );
+                const data = await readJson(response);
+                const payment = data.payment;
+
+                if (!payment) throw new Error("Payment details were not returned by the server.");
+
+                paymentProvider = String(payment.provider || "").toLowerCase();
+                document.getElementById("amount").textContent =
+                    formatAmount(payment.amount, payment.currency);
+                document.getElementById("provider").textContent =
+                    paymentProvider === "mtn_momo" ? "MTN MoMo" :
+                    paymentProvider === "stripe" ? "Credit or debit card (Stripe)" : "Unavailable";
+                document.getElementById("paymentStatus").textContent =
+                    String(payment.status || "Unknown");
+
+                if (payment.phone_masked) {
+                    document.getElementById("maskedPhone").textContent = payment.phone_masked;
+                    document.getElementById("maskedPhoneRow").hidden = false;
+                }
+
+                paymentContent.hidden = false;
+
+                if (String(payment.status).toLowerCase() === "paid") {
+                    showNotice("This appointment payment is already marked as paid.", "success");
+                    return;
+                }
+
+                if (payment.can_pay === false) {
+                    showNotice("This payment is not currently available. Please contact support for assistance.", "warning");
+                    return;
+                }
+
+                if (paymentProvider === "mtn_momo" && String(payment.currency).toUpperCase() === "GHS") {
+                    mtnSection.hidden = false;
+                    showNotice("Enter the Ghana mobile number that should receive the payment approval prompt.", "info");
+                } else if (paymentProvider === "stripe" && String(payment.currency).toUpperCase() === "CAD") {
+                    stripeSection.hidden = false;
+                    showNotice("Your payment details are ready. Continue when you are ready to pay.", "info");
+                } else {
+                    showNotice("The payment method or currency could not be verified. Please contact support.", "error");
+                }
+
+                if (new URLSearchParams(window.location.search).get("cancelled") === "1" &&
+                    paymentProvider === "stripe") {
+                    showNotice("Checkout was cancelled. No new payment has been submitted. You can continue to checkout again when ready.", "warning");
+                }
+            } catch (error) {
+                showNotice(error.message || "Unable to load payment details. Please check the link or contact support.", "error");
+            }
+        }
+
+        mtnPayButton.addEventListener("click", async () => {
+            if (mtnRequestAttempted) return;
+
+            const payerPhone = document.getElementById("payerPhone").value.trim();
+            if (!payerPhone) {
+                showNotice("Enter the Ghana MTN mobile number that should receive the payment request.", "warning");
+                return;
+            }
+
+            mtnRequestAttempted = true;
+            mtnPayButton.disabled = true;
+            showNotice("Submitting your MTN MoMo request. Please wait and do not submit another request.", "info");
+
+            try {
+                const response = await fetch(
+                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}/mtn-create-request`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+                        body: JSON.stringify({ payer_msisdn: payerPhone })
+                    }
+                );
+
+                const data = await response.json().catch(() => ({}));
+
+                if (!response.ok) {
+                    if (response.status === 400 && !data.reference_exists && !data.outcome_uncertain) {
+                        mtnRequestAttempted = false;
+                        mtnPayButton.disabled = false;
+                        showNotice(data.error || "Please check the mobile number and try again.", "error");
+                        return;
+                    }
+
+                    mtnStatusButton.hidden = false;
+                    showNotice(
+                        (data.error || "The payment request could not be confirmed.") +
+                        " Do not submit another MTN request. Use Check Payment Status first.",
+                        "warning"
+                    );
+                    return;
+                }
+
+                mtnStatusButton.hidden = false;
+                showNotice(
+                    "Your MTN MoMo request was accepted. Check your phone and approve the payment prompt. Then select Check Payment Status.",
+                    "success"
+                );
+            } catch {
+                mtnStatusButton.hidden = false;
+                showNotice(
+                    "We could not confirm the request outcome. Do not submit another MTN request. Check your payment status before taking further action.",
+                    "warning"
+                );
+            }
+        });
+
+        mtnStatusButton.addEventListener("click", async () => {
+            if (statusCheckInProgress) return;
+            statusCheckInProgress = true;
+            mtnStatusButton.disabled = true;
+            showNotice("Checking the MTN MoMo payment status...", "info");
+
+            try {
+                const response = await fetch(
+                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}/mtn-status`,
+                    { method: "GET", headers: { "Accept": "application/json" } }
+                );
+                const data = await response.json().catch(() => ({}));
+
+                if (!response.ok) {
+                    showNotice(data.error || "Unable to check the payment status. Please try again later.", "warning");
+                    return;
+                }
+
+                const payment = data.payment || {};
+                const status = String(payment.status || data.mtn_status || "Pending");
+                document.getElementById("paymentStatus").textContent = status;
+
+                if (status.toLowerCase() === "paid" || String(data.mtn_status).toUpperCase() === "SUCCESSFUL") {
+                    showNotice("Payment confirmed. Your MTN MoMo payment has been received.", "success");
+                    mtnPayButton.hidden = true;
+                    mtnStatusButton.hidden = true;
+                    return;
+                }
+
+                if (status.toLowerCase() === "failed" || String(data.mtn_status).toUpperCase() === "FAILED") {
+                    showNotice("MTN reports that this payment failed. Please contact support before making another payment.", "error");
+                    mtnPayButton.hidden = true;
+                    mtnStatusButton.hidden = true;
+                    return;
+                }
+
+                showNotice("The payment is still pending. If you received an MTN prompt, approve it and check again shortly. Do not submit another request.", "warning");
+            } catch {
+                showNotice("Unable to check the payment status right now. Please try again later. Do not submit another MTN request.", "warning");
+            } finally {
+                statusCheckInProgress = false;
+                mtnStatusButton.disabled = false;
+            }
+        });
+
+        stripePayButton.addEventListener("click", async () => {
+            stripePayButton.disabled = true;
+            showNotice("Preparing secure Stripe checkout...", "info");
+
+            try {
+                const response = await fetch(
+                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}/stripe-checkout`,
+                    {
+                        method: "POST",
+                        headers: { "Accept": "application/json" }
+                    }
+                );
+                const data = await readJson(response);
+
+                if (!data.checkout_url || !/^https:\/\/checkout\.stripe\.com\//i.test(data.checkout_url)) {
+                    throw new Error("The secure checkout address could not be verified. Please contact support.");
+                }
+
+                window.location.assign(data.checkout_url);
+            } catch (error) {
+                showNotice(error.message || "Unable to prepare Stripe checkout. Please try again later.", "error");
+                stripePayButton.disabled = false;
+            }
+        });
+
+        loadPayment();
+    })();
+    </script>
+</body>
+</html>

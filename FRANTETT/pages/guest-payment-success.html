@@ -1,0 +1,252 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0b6b53">
+    <title>Payment Verification | FranTett Healthcare</title>
+    <style>
+        :root {
+            color-scheme: light;
+            font-family: Arial, Helvetica, sans-serif;
+            color: #20312d;
+            background: #f4f8f6;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; }
+        .header {
+            background: #0b6b53;
+            color: white;
+            padding: 22px 18px;
+            text-align: center;
+        }
+        .brand { font-size: 23px; font-weight: 700; }
+        .tagline { margin-top: 5px; font-size: 13px; opacity: .9; }
+        main {
+            width: min(100% - 28px, 540px);
+            margin: 42px auto;
+        }
+        .card {
+            background: white;
+            border: 1px solid #e1ebe6;
+            border-radius: 14px;
+            padding: 28px;
+            box-shadow: 0 8px 28px rgba(20, 60, 45, .07);
+            text-align: center;
+        }
+        .status-icon {
+            width: 62px;
+            height: 62px;
+            margin: 0 auto 18px;
+            border-radius: 50%;
+            display: grid;
+            place-items: center;
+            background: #edf5fb;
+            color: #285c7b;
+            font-size: 30px;
+            font-weight: 700;
+        }
+        h1 { margin: 0 0 12px; font-size: 25px; color: #164b3c; }
+        #message { color: #63736d; line-height: 1.6; margin: 0; }
+        .notice {
+            display: none;
+            padding: 13px 14px;
+            border-radius: 8px;
+            margin: 20px 0;
+            font-size: 14px;
+            line-height: 1.5;
+            overflow-wrap: anywhere;
+            text-align: left;
+        }
+        .notice.info { display: block; background: #edf5fb; color: #244e6b; }
+        .notice.error { display: block; background: #fff0ef; color: #8b2924; }
+        .notice.success { display: block; background: #eaf7ef; color: #1d633c; }
+        .notice.warning { display: block; background: #fff7e8; color: #76521a; }
+        button {
+            width: 100%;
+            min-height: 48px;
+            border: 0;
+            border-radius: 8px;
+            padding: 12px 16px;
+            background: #0b6b53;
+            color: white;
+            font: inherit;
+            font-weight: 700;
+            cursor: pointer;
+            margin-top: 18px;
+        }
+        button:disabled { opacity: .55; cursor: not-allowed; }
+        .footer {
+            text-align: center;
+            color: #74827c;
+            font-size: 12px;
+            margin: 20px 0 28px;
+            line-height: 1.5;
+        }
+        [hidden] { display: none !important; }
+        @media (max-width: 480px) {
+            main { margin: 20px auto; }
+            .card { padding: 22px 18px; }
+            h1 { font-size: 22px; }
+        }
+    </style>
+</head>
+<body>
+    <header class="header">
+        <div class="brand">FranTett Healthcare</div>
+        <div class="tagline">Your Health, Our Priority</div>
+    </header>
+
+    <main>
+        <section class="card">
+            <div id="statusIcon" class="status-icon" aria-hidden="true">…</div>
+            <h1 id="heading">Verifying Your Payment</h1>
+            <p id="message">Please wait while FranTett Healthcare verifies your Stripe payment.</p>
+
+            <div id="notice" class="notice info" role="status" aria-live="polite">
+                Contacting the payment verification service...
+            </div>
+
+            <button id="retryButton" type="button" hidden>
+                Check Payment Again
+            </button>
+        </section>
+
+        <div class="footer">
+            FranTett Healthcare · Your Health, Our Priority<br>
+            If you need help, please contact the healthcare provider.
+        </div>
+    </main>
+
+    <script>
+    (() => {
+        "use strict";
+
+        const isLiveServer = window.location.port === "5500";
+        const apiBase = isLiveServer
+            ? `https://${window.location.hostname}:3000`
+            : `${window.location.protocol}//${window.location.host}`;
+
+        const params = new URLSearchParams(window.location.search);
+        const token = params.get("token") || "";
+        const sessionId = params.get("session_id") || "";
+
+        const heading = document.getElementById("heading");
+        const message = document.getElementById("message");
+        const notice = document.getElementById("notice");
+        const statusIcon = document.getElementById("statusIcon");
+        const retryButton = document.getElementById("retryButton");
+
+        let verificationInProgress = false;
+        let paymentConfirmed = false;
+
+        function showNotice(text, type = "info") {
+            notice.textContent = text;
+            notice.className = `notice ${type}`;
+        }
+
+        function showRetry() {
+            retryButton.hidden = false;
+            retryButton.disabled = false;
+        }
+
+        async function verifyPayment() {
+            if (verificationInProgress || paymentConfirmed) return;
+
+            if (!/^[a-f0-9]{64}$/i.test(token) ||
+                !/^cs_[A-Za-z0-9_]+$/.test(sessionId)) {
+                heading.textContent = "Unable to Verify Payment";
+                message.textContent =
+                    "The payment return information is missing or invalid.";
+                statusIcon.textContent = "!";
+                showNotice(
+                    "Please return to your appointment payment link or contact support. Do not make another payment until the transaction has been checked.",
+                    "error"
+                );
+                retryButton.hidden = true;
+                return;
+            }
+
+            verificationInProgress = true;
+            retryButton.disabled = true;
+            retryButton.hidden = true;
+
+            heading.textContent = "Verifying Your Payment";
+            message.textContent =
+                "Please wait while FranTett Healthcare checks the payment with Stripe.";
+            statusIcon.textContent = "…";
+            showNotice("Checking payment status securely...", "info");
+
+            try {
+                const url =
+                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}` +
+                    `/stripe-status?session_id=${encodeURIComponent(sessionId)}`;
+
+                const response = await fetch(url, {
+                    method: "GET",
+                    headers: { "Accept": "application/json" }
+                });
+
+                const data = await response.json().catch(() => ({}));
+
+                if (!response.ok) {
+                    throw new Error(
+                        data.error || `Verification request failed (${response.status}).`
+                    );
+                }
+
+                const status = String(data.status || "").toLowerCase();
+
+                if (status === "paid") {
+                    paymentConfirmed = true;
+                    heading.textContent = "Payment Confirmed";
+                    message.textContent =
+                        "FranTett Healthcare has verified that your appointment payment was received successfully.";
+                    statusIcon.textContent = "✓";
+                    showNotice(
+                        "Your payment is confirmed. You may safely close this page.",
+                        "success"
+                    );
+                    retryButton.hidden = true;
+                    return;
+                }
+
+                heading.textContent = "Payment Not Yet Confirmed";
+                message.textContent =
+                    "Stripe has not yet confirmed a completed payment.";
+                statusIcon.textContent = "!";
+                showNotice(
+                    "Your payment status is currently " +
+                    (data.status || "pending") +
+                    ". If you have just completed checkout, wait briefly and check again. Do not pay again while the transaction is being verified.",
+                    "warning"
+                );
+                showRetry();
+
+            } catch (error) {
+                heading.textContent = "Payment Verification Incomplete";
+                message.textContent =
+                    "We could not confirm your payment at this time.";
+                statusIcon.textContent = "!";
+                showNotice(
+                    (error.message || "The verification service could not be reached.") +
+                    " This does not necessarily mean your payment failed. Please check again before attempting another payment.",
+                    "warning"
+                );
+                showRetry();
+
+            } finally {
+                verificationInProgress = false;
+                if (!paymentConfirmed && !retryButton.hidden) {
+                    retryButton.disabled = false;
+                }
+            }
+        }
+
+        retryButton.addEventListener("click", verifyPayment);
+
+        verifyPayment();
+    })();
+    </script>
+</body>
+</html>

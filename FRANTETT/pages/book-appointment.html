@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -975,6 +975,31 @@ header .nav-links a:hover {
 
                     </div>
 
+                    <div class="form-row">
+
+                        <div class="form-group">
+                            <label for="address">Address</label>
+                            <input
+                                type="text"
+                                id="address"
+                                name="address"
+                                placeholder="Enter your residential address"
+                            >
+                        </div>
+
+                        <div class="form-group">
+                            <label for="countryOfResidence">Country of Residence</label>
+                            <input
+                                type="text"
+                                id="countryOfResidence"
+                                name="country_of_residence"
+                                placeholder="e.g. Canada"
+                                autocomplete="country-name"
+                                required
+                            >
+                        </div>
+
+                    </div>
 
                     <div class="form-group">
 
@@ -1036,6 +1061,17 @@ header .nav-links a:hover {
                     </div>
 
 
+<div class="form-group">
+    <label for="appointment_type">Appointment Category</label>
+    <select id="appointment_type" name="appointment_type" required>
+        <option value="">Select appointment category</option>
+        <option value="General consultation">General consultation</option>
+        <option value="Follow-up consultation">Follow-up consultation</option>
+        <option value="Specialist consultation">Specialist consultation</option>
+        <option value="Paediatric consultation">Paediatric consultation</option>
+        <option value="Other">Other</option>
+    </select>
+</div>
                     <div class="form-group">
 
                         <label for="reason">
@@ -1123,6 +1159,75 @@ const message =
 
 
 // ============================================================
+async function loadPatientProfile() {
+    const patientToken =
+        localStorage.getItem("patientToken");
+
+    if (!patientToken) {
+        return;
+    }
+
+    try {
+        const response = await fetch(
+            window.FRANTETT_API + "/api/patient/dashboard",
+            {
+                method: "GET",
+                headers: {
+                    "Authorization": `Bearer ${patientToken}`
+                }
+            }
+        );
+
+        if (!response.ok) {
+            console.warn(
+                "Patient profile could not be loaded:",
+                response.status
+            );
+            return;
+        }
+
+        const data = await response.json();
+        const patient = data.patient;
+
+        if (!patient) {
+            return;
+        }
+
+        const fullName = [
+            patient.first_name,
+            patient.last_name
+        ].filter(Boolean).join(" ");
+
+        const fields = [
+            ["patientName", fullName],
+            ["phone", patient.phone],
+            ["email", patient.email],
+            ["address", patient.address],
+            ["countryOfResidence", patient.country_of_residence]
+        ];
+
+        fields.forEach(([id, value]) => {
+            const field = document.getElementById(id);
+
+            if (
+                field &&
+                value !== null &&
+                value !== undefined &&
+                String(value).trim()
+            ) {
+                field.value = String(value);
+            }
+        });
+
+    } catch (error) {
+        console.warn(
+            "Unable to load patient profile:",
+            error
+        );
+    }
+}
+
+loadPatientProfile();
 // FRANTETT-DYNAMIC-DOCTOR-LIST-V1
 // Load active healthcare providers from the Doctors API.
 // Existing appointment submission workflow is unchanged.
@@ -1274,6 +1379,12 @@ if (token) {
         phone:
             data.phone,
 
+        address:
+            data.address,
+
+        country_of_residence:
+            data.country_of_residence,
+
         doctor:
             document.getElementById("doctor")
                 .selectedOptions[0].text,
@@ -1284,8 +1395,8 @@ if (token) {
         appointment_time:
             data.appointment_time,
 
-        reason:
-            data.reason
+        appointment_type: data.appointment_type,
+            reason: data.reason
 
     };
 
@@ -1465,8 +1576,16 @@ if (
 message.style.display =
     "block";
 
+if (result.payment_url) {
+    message.textContent =
+        "Appointment booked successfully! Redirecting you to payment...";
+    form.reset();
+    window.location.assign(result.payment_url);
+    return;
+}
+
 message.textContent =
-    "Appointment booked successfully!" +
+    "Appointment booked successfully, but the payment link was not returned. Please contact support before booking again." +
     documentUploadMessage;
 
 form.reset();
