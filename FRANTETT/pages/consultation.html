@@ -1098,10 +1098,7 @@
 
 </style>
 <script>
-    window.FRANTETT_API =
-        "https://" +
-        window.location.hostname +
-        ":3000";
+    window.FRANTETT_API = (window.location.port === "5500" ? "https://" + window.location.hostname + ":3000" : window.location.origin);
 </script>    <link rel="stylesheet" href="../frantett-theme.css">
 </head>
 
@@ -2051,7 +2048,7 @@ async function startConsultation() {
 
         const response =
             await fetch(
-                `${API_URL}/api/livekit/token`,
+                `${API_URL}/api/video/token`,
                 {
 
                     method: "POST",
@@ -2059,19 +2056,7 @@ async function startConsultation() {
                     headers:
                         getAuthHeaders(),
 
-                    body:
-    JSON.stringify({
-
-        roomName:
-            roomName,
-
-        participantName:
-            "Participant",
-
-        participantIdentity:
-            `user-${appointmentId}-${Date.now()}`
-
-    })
+                    body: JSON.stringify({ appointment_id: appointmentId, participant_name: "Participant" })
 
                 }
             );
@@ -2121,13 +2106,7 @@ async function startConsultation() {
         }
 
 
-        if (!data.url) {
-
-    throw new Error(
-        "LiveKit server URL is missing."
-    );
-
-}
+        if (!data.serverUrl) { throw new Error("LiveKit server URL is missing."); }
 
 
         setStatus(
@@ -2230,10 +2209,7 @@ async function startConsultation() {
          * Connect.
          */
 
-       await room.connect(
-    data.url,
-    data.token
-);
+       await room.connect(data.serverUrl, data.token);
 
 
         setConnection(

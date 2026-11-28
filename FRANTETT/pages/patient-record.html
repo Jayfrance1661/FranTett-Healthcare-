@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -6633,10 +6633,7 @@ button.ft-nav-link {
 
 let currentPatientId = null;
 
-const API_URL =
-    window.location.port === "5500"
-        ? `https://${window.location.hostname}:3000`
-        : `${window.location.protocol}//${window.location.host}`;
+const API_URL = window.location.port === "5500" ? "https://" + window.location.hostname + ":3000" : window.location.origin;
 
 
 /* =====================================================
@@ -6822,59 +6819,40 @@ function openNewConsultation() {
 ===================================================== */
 
 async function apiGet(url) {
-
-    const token =
-        getToken();
+    const token = getToken();
 
     if (!token) {
-
-        window.location.href =
-            "login.html";
-
-        throw new Error(
-            "Session expired."
-        );
+        window.location.href = "login.html";
+        throw new Error("Session expired.");
     }
 
-    const response =
-        await fetch(
-            url,
-            {
-                method: "GET",
+    const response = await fetch(url, {
+        method: "GET",
+        headers: { "Authorization": `Bearer ${token}` }
+    });
 
-                headers: {
-                    "Authorization":
-                        `Bearer ${token}`
-                }
-            }
-        );
+    const data = await response.json().catch(() => ({}));
+    const authMessage = String(data.message || data.error || "")
+        .trim()
+        .toLowerCase();
 
+    // Log out only for missing authentication or the backend's
+    // specific invalid/expired-token response.
     if (
         response.status === 401 ||
-        response.status === 403
+        (
+            response.status === 403 &&
+            authMessage === "invalid or expired token"
+        )
     ) {
-
-        localStorage.removeItem(
-            "frantett_token"
-        );
-
-        window.location.href =
-            "login.html";
-
-        throw new Error(
-            "Session expired."
-        );
+        localStorage.removeItem("frantett_token");
+        window.location.href = "login.html";
+        throw new Error("Session expired.");
     }
 
-    const data =
-        await response.json();
-
+    // Other 403 responses remain permission errors; preserve the token.
     if (!response.ok) {
-
-        throw new Error(
-            data.message ||
-            `Request failed (${response.status})`
-        );
+        throw new Error(data.message || `Request failed (${response.status})`);
     }
 
     return data;

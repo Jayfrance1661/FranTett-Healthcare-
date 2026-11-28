@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -1202,10 +1202,7 @@
     </style>
 
 <script>
-    window.FRANTETT_API =
-        "https://" +
-        window.location.hostname +
-        ":3000";
+    window.FRANTETT_API = (window.location.port === "5500" ? "https://" + window.location.hostname + ":3000" : window.location.origin);
 </script></head>
 
 
@@ -1668,6 +1665,24 @@
 
                         </div>
 
+
+                        <!-- COUNTRY OF RESIDENCE -->
+                        <div class="form-group">
+                            <label for="country_of_residence">
+                                Country of Residence
+                            </label>
+                            <div class="input-wrapper">
+                                <input
+                                    type="text"
+                                    id="country_of_residence"
+                                    name="country_of_residence"
+                                    class="form-input"
+                                    placeholder="Enter your country of residence"
+                                    autocomplete="country-name"
+                                    required
+                                >
+                            </div>
+                        </div>
                         <!-- PASSWORD -->
 
                         <div class="form-group">
@@ -2183,6 +2198,12 @@
                         .value
                         .trim();
 
+                const countryOfResidence =
+                    document
+                        .getElementById("country_of_residence")
+                        .value
+                        .trim();
+
                 const password =
                     document
                         .getElementById("password")
@@ -2381,7 +2402,11 @@
 
                                     address:
                                         address || null,
-password:
+
+                                    country_of_residence:
+                                        countryOfResidence,
+
+                                    password:
                                         password
 
                                 })

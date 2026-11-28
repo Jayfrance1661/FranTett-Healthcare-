@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -1334,10 +1334,7 @@
            FRANTETT STAFF PAYMENTS
            ===================================================== */
 
-        window.FRANTETT_API =
-            "https://" +
-            window.location.hostname +
-            ":3000";
+        window.FRANTETT_API = (window.location.port === "5500" ? "https://" + window.location.hostname + ":3000" : window.location.origin);
 
         const API_URL = window.FRANTETT_API;
 
@@ -1872,6 +1869,16 @@
                 `${formatPatient(payment)} • ${formatAmount(payment)}`;
 
             document.getElementById("paymentModalBody").innerHTML = `
+                ${payment.review_required === true ? `
+                    <div class="frantett-detail-box full" role="alert">
+                        <div class="frantett-detail-label">
+                            Staff Review Required
+                        </div>
+                        <div class="frantett-detail-value">
+                            This payment is marked Paid, but its appointment is Cancelled. Please review the payment and appointment before taking further action.
+                        </div>
+                    </div>
+                ` : ""}
                 <div class="frantett-payment-detail-grid">
 
                     <div class="frantett-detail-box">
@@ -1949,6 +1956,15 @@
                             ${payment.appointment_id
                                 ? `#${escapeHtml(payment.appointment_id)}`
                                 : "Not linked"}
+                        </div>
+                    </div>
+
+                    <div class="frantett-detail-box">
+                        <div class="frantett-detail-label">
+                            Appointment Status
+                        </div>
+                        <div class="frantett-detail-value">
+                            ${escapeHtml(payment.appointment_status || "Not available")}
                         </div>
                     </div>
 

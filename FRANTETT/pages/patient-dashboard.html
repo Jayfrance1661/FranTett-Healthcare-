@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -1098,10 +1098,7 @@
 
     </style>
 <script>
-    window.FRANTETT_API =
-        "https://" +
-        window.location.hostname +
-        ":3000";
+    window.FRANTETT_API = (window.location.port === "5500" ? "https://" + window.location.hostname + ":3000" : window.location.origin);
 </script>    <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js">
 
 
@@ -7126,6 +7123,25 @@ header button[aria-label*="menu" i] svg {
     font-size: 8px !important;
 }
 
+/* Payment status */
+#appointmentsSection .appointment-payment-status,
+#dashboardSection .appointment-payment-status {
+    display: block !important;
+    width: fit-content !important;
+    margin-top: 6px !important;
+    padding: 4px 8px !important;
+    border-radius: 999px !important;
+    background: #F1F5F9 !important;
+    color: #475569 !important;
+    font-size: 10px !important;
+    font-weight: 700 !important;
+}
+
+#appointmentsSection .appointment-payment-status.payment-paid,
+#dashboardSection .appointment-payment-status.payment-paid {
+    background: #ECFDF5 !important;
+    color: #047857 !important;
+}
 /* Action area */
 #appointmentsSection .appointment-actions {
     display: flex !important;
@@ -11176,6 +11192,16 @@ function appointmentHTML(
         appointment.status ||
         "Pending";
 
+    const paymentStatus =
+        String(appointment.payment_status || "").trim();
+
+    const paymentStatusLabel =
+        paymentStatus || "Not recorded";
+
+    const paymentStatusClass =
+        paymentStatus.toLowerCase() === "paid"
+            ? "payment-paid"
+            : "payment-other";
     const appointmentId =
         Number(appointment.id);
 
@@ -11286,6 +11312,9 @@ function appointmentHTML(
                     ${escapeHTML(appointmentStatus)}
                 </span>
 
+                <span class="appointment-payment-status ${paymentStatusClass}">
+                    Payment: ${escapeHTML(paymentStatusLabel)}
+                </span>
             </div>
 
             <div class="appointment-actions">

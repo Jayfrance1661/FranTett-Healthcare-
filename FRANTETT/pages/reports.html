@@ -1096,10 +1096,7 @@
 </div>
 
 <script>
-    window.FRANTETT_API =
-        "https://" +
-        window.location.hostname +
-        ":3000";
+    window.FRANTETT_API = (window.location.port === "5500" ? "https://" + window.location.hostname + ":3000" : window.location.origin);
 
     const API_URL = window.FRANTETT_API;
 

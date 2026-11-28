@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -80,36 +80,160 @@
 </head>
 
 <body>
+    <main class="card" style="max-width:520px;margin:60px auto;padding:32px 24px;text-align:center;border-radius:16px;">
+        <div id="paymentIcon" aria-hidden="true" style="font-size:48px;margin-bottom:12px;">&#8987;</div>
+        <h1 id="paymentHeading">Checking payment status...</h1>
+        <p id="paymentMessage" role="status" aria-live="polite">
+            Please wait while we verify your payment with the server.
+        </p>
+        <p id="paymentReference" style="overflow-wrap:anywhere;"></p>
+        <a id="returnLink" href="/pages/patients.html"
+           style="display:inline-block;margin-top:18px;padding:12px 20px;border-radius:8px;text-decoration:none;">
+            Return to Patient Portal
+        </a>
+    </main>
 
-<div class="card">
-    <div class="icon">✓</div>
+    <script>
+    (async function verifyStripePayment() {
+        const heading = document.getElementById("paymentHeading");
+        const message = document.getElementById("paymentMessage");
+        const icon = document.getElementById("paymentIcon");
+        const reference = document.getElementById("paymentReference");
+        const returnLink = document.getElementById("returnLink");
 
-    <h1>Payment Successful</h1>
+        const params = new URLSearchParams(window.location.search);
+        const paymentId = params.get("payment_id") || "";
+        const sessionId = params.get("session_id") || "";
 
-    <p>
-        Thank you. Your payment has been successfully received.
-        Your payment record has been updated in FranTett Healthcare.
-    </p>
+        const isLiveServer = window.location.port === "5500";
+        const apiBase = isLiveServer
+            ? `https://${window.location.hostname}:3000`
+            : `${window.location.protocol}//${window.location.host}`;
 
-    <div class="reference">
-        <strong>Payment Reference</strong>
-        <br>
-        <span id="sessionId">Processing...</span>
-    </div>
+        returnLink.href = isLiveServer
+            ? "/pages/patients.html"
+            : "/patients.html";
 
-    <a href="/patients.html" class="button">
-        Return to Patient Portal
-    </a>
-</div>
+        function showResult(title, detail, symbol) {
+            heading.textContent = title;
+            message.textContent = detail;
+            icon.textContent = symbol;
+        }
 
-<script>
-    const params = new URLSearchParams(window.location.search);
-    const sessionId = params.get("session_id");
+        if (!paymentId || !/^\d+$/.test(paymentId) || !sessionId) {
+            showResult(
+                "Unable to verify payment",
+                "The payment reference is incomplete. Please return to the portal and check your payment history.",
+                "!"
+            );
+            return;
+        }
 
-    document.getElementById("sessionId").textContent =
-        sessionId || "Payment completed";
-</script>
+        reference.textContent = "Payment reference: " + paymentId;
 
+        const token =
+            localStorage.getItem("frantett_token") ||
+            localStorage.getItem("patientToken") ||
+            localStorage.getItem("token");
+
+        if (!token) {
+            showResult(
+                "Sign-in required",
+                "We cannot verify this payment because no saved sign-in token was found. Sign in to the patient portal and check your payment history.",
+                "!"
+            );
+            return;
+        }
+
+        const endpoint =
+            `${apiBase}/api/payments/${encodeURIComponent(paymentId)}` +
+            `/stripe-status?session_id=${encodeURIComponent(sessionId)}`;
+
+        for (let attempt = 0; attempt < 8; attempt++) {
+            try {
+                const response = await fetch(endpoint, {
+                    method: "GET",
+                    headers: {
+                        "Authorization": `Bearer ${token}`,
+                        "Accept": "application/json"
+                    },
+                    cache: "no-store"
+                });
+
+                const data = await response.json().catch(() => ({}));
+
+                if (!response.ok) {
+                    if (response.status === 401 || response.status === 403) {
+                        showResult(
+                            "Sign-in required",
+                            "Your session may have expired, or this account may not have permission to view the payment. Sign in again and check your payment history.",
+                            "!"
+                        );
+                    } else {
+                        showResult(
+                            "Payment status unavailable",
+                            data.error || "The server could not verify this payment. Please check your payment history before trying again.",
+                            "!"
+                        );
+                    }
+                    return;
+                }
+
+                const status = String(data.status || "").trim().toLowerCase();
+
+                if (status === "paid") {
+                    showResult(
+                        "Payment Successful",
+                        "The server confirms that your payment has been marked as paid.",
+                        "\u2713"
+                    );
+                    return;
+                }
+
+                if (status === "failed") {
+                    showResult(
+                        "Payment Failed",
+                        "The server reports that this payment failed. Check your payment history before trying another payment.",
+                        "\u2717"
+                    );
+                    return;
+                }
+
+                if (status !== "pending") {
+                    showResult(
+                        "Payment status unavailable",
+                        "The server returned an unrecognised payment status. Please check your payment history.",
+                        "!"
+                    );
+                    return;
+                }
+
+                if (attempt < 7) {
+                    showResult(
+                        "Payment is still processing",
+                        "We have not received confirmation yet. Checking again automatically...",
+                        "\u8987"
+                    );
+                    await new Promise(resolve => setTimeout(resolve, 2000));
+                }
+            } catch (error) {
+                console.error("Payment status verification error:", error);
+                showResult(
+                    "Unable to reach the server",
+                    "We could not verify the payment status. Check your connection and payment history. Do not pay again until you confirm the first payment's status.",
+                    "!"
+                );
+                return;
+            }
+        }
+
+        showResult(
+            "Payment pending",
+            "Payment confirmation has not arrived yet. Please check your payment history later. Do not make another payment until you confirm the status.",
+            "\u8987"
+        );
+    })();
+    </script>
 </body>
 </html>
 

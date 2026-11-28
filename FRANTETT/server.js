@@ -10,8 +10,35 @@ const crypto = require("crypto");
 const nodemailer = require("nodemailer");
 const { AccessToken } = require("livekit-server-sdk");
 const Stripe = require("stripe");
+const countryList = require("country-list");
 const multer = require("multer");
 require("dotenv").config();
+
+// Normalize explicit country-of-residence names; never infer residence.
+function normalizeCountryOfResidence(value) {
+    if (typeof value !== "string" || !value.trim()) {
+        return null;
+    }
+
+    const input = value.trim().toLocaleLowerCase("en");
+    const aliases = new Map([
+        ["united states", "United States of America (the)"],
+        ["us", "United States of America (the)"],
+        ["usa", "United States of America (the)"],
+        ["united kingdom", "United Kingdom of Great Britain and Northern Ireland (the)"],
+        ["uk", "United Kingdom of Great Britain and Northern Ireland (the)"],
+        ["great britain", "United Kingdom of Great Britain and Northern Ireland (the)"]
+    ]);
+
+    const alias = aliases.get(input);
+    if (alias) {
+        return countryList.getNames().includes(alias) ? alias : null;
+    }
+
+    return countryList.getNames().find(
+        name => name.toLocaleLowerCase("en") === input
+    ) || null;
+}
 
 // ==========================================
 // STRIPE PAYMENT CONFIGURATION
@@ -40,6 +67,8 @@ const MTN_API_KEY =
 // ==========================================
 // MTN MOMO ACCESS TOKEN
 // ==========================================
+const MTN_REQUEST_TIMEOUT_MS = 30000;
+
 async function getMtnAccessToken() {
 
     if (!MTN_SUBSCRIPTION_KEY || !MTN_API_USER || !MTN_API_KEY) {
@@ -55,6 +84,7 @@ async function getMtnAccessToken() {
     const response = await fetch(
         `${MTN_BASE_URL}/collection/token/`,
         {
+            signal: AbortSignal.timeout(MTN_REQUEST_TIMEOUT_MS),
             method: "POST",
 
             headers: {
@@ -69,10 +99,10 @@ async function getMtnAccessToken() {
 
     if (!response.ok) {
 
-        const errorText = await response.text();
+
 
         throw new Error(
-            `MTN access token request failed: ${response.status} ${errorText}`
+            `MTN access token request failed with HTTP ${response.status}.`
         );
     }
 
@@ -88,6 +118,10 @@ async function getMtnAccessToken() {
 }
 
 const app = express();
+
+if (process.env.NODE_ENV === "production") {
+    app.set("trust proxy", 1);
+}
 
 
 app.use(
@@ -110,12 +144,30 @@ app.use(
 app.use(express.json());
 
 // Serve all files inside the pages folder
+app.use((req, res, next) => {
+    let requestedFile;
+
+    try {
+        requestedFile = path.basename(decodeURIComponent(req.path || ""));
+    } catch {
+        return res.status(400).send("Bad request");
+    }
+
+    const isBackupFile =
+        /(?:^|[._-])(?:backup|bak|old|orig|before)\d*(?:[._-]|$)/i.test(requestedFile);
+
+    if (isBackupFile) {
+        return res.status(404).send("Not found");
+    }
+
+    next();
+});
 app.use(express.static(path.join(__dirname, "pages")));
 app.get(["/","/index.html"], (req, res) => {
     res.sendFile(path.join(__dirname, "index.html"));
 });
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 
 // ==========================================
 // FRANTETT PATIENT DOCUMENT STORAGE
@@ -202,13 +254,19 @@ function generateMeetingRoom() {
 // POSTGRESQL CONNECTION
 // ==========================================
 
-const pool = new Pool({
-    user: process.env.DB_USER,
-    host: process.env.DB_HOST,
-    database: process.env.DB_NAME,
-    password: process.env.DB_PASSWORD,
-    port: Number(process.env.DB_PORT)
-});
+const pool = new Pool(
+    process.env.DATABASE_URL
+        ? {
+            connectionString: process.env.DATABASE_URL
+        }
+        : {
+            user: process.env.DB_USER,
+            host: process.env.DB_HOST,
+            database: process.env.DB_NAME,
+            password: process.env.DB_PASSWORD,
+            port: Number(process.env.DB_PORT)
+        }
+);
 
 // ==========================================
 // TEST POSTGRESQL CONNECTION
@@ -422,6 +480,29 @@ app.post("/api/staff/register", async (req, res) => {
 
         }
 
+
+        // Validate requested staff role
+        const normalizedRole =
+            role.trim().toLowerCase();
+
+        const allowedRegistrationRoles = [
+            "staff",
+            "nurse",
+            "doctor",
+            "reception",
+            "receptionist"
+        ];
+
+        if (
+            !allowedRegistrationRoles.includes(
+                normalizedRole
+            )
+        ) {
+            return res.status(400).json({
+                message:
+                    "Invalid staff registration role."
+            });
+        }
 
         // Validate password
         if (password.length < 6) {
@@ -876,6 +957,7 @@ app.post("/api/patient/register", async (req, res) => {
             date_of_birth,
             gender,
             address,
+            country_of_residence,
             password
         } = req.body;
 
@@ -883,12 +965,14 @@ app.post("/api/patient/register", async (req, res) => {
             !first_name ||
             !last_name ||
             !email ||
-            !password
+            !password ||
+            typeof country_of_residence !== "string" ||
+            !country_of_residence.trim()
         ) {
 
             return res.status(400).json({
                 message:
-                    "First name, last name, email and password are required."
+                    "First name, last name, email, password and country of residence are required."
             });
 
         }
@@ -904,6 +988,16 @@ app.post("/api/patient/register", async (req, res) => {
 
         const normalizedEmail =
             email.trim().toLowerCase();
+
+        const normalizedCountryOfResidence =
+            normalizeCountryOfResidence(country_of_residence);
+
+        if (!normalizedCountryOfResidence) {
+            return res.status(400).json({
+                message:
+                    "Please enter a recognized country name for your country of residence."
+            });
+        }
 
         // Check whether this email already has an account
         const existingAccount =
@@ -946,6 +1040,35 @@ app.post("/api/patient/register", async (req, res) => {
             patient =
                 existingPatient.rows[0];
 
+            // Save the explicitly entered country only
+            // when this existing patient has no country recorded.
+            if (
+                !patient.country_of_residence ||
+                !patient.country_of_residence.trim()
+            ) {
+                const countryUpdate =
+                    await pool.query(
+                        `
+                        UPDATE patients
+                        SET country_of_residence = $1
+                        WHERE id = $2
+                          AND (
+                              country_of_residence IS NULL
+                              OR TRIM(country_of_residence) = ''
+                          )
+                        RETURNING *
+                        `,
+                        [
+                            normalizedCountryOfResidence,
+                            patient.id
+                        ]
+                    );
+
+                if (countryUpdate.rows.length > 0) {
+                    patient = countryUpdate.rows[0];
+                }
+            }
+
         } else {
 
             const patientResult =
@@ -959,10 +1082,11 @@ app.post("/api/patient/register", async (req, res) => {
                         phone,
                         date_of_birth,
                         gender,
-                        address
+                        address,
+                        country_of_residence
                     )
                     VALUES
-                    ($1, $2, $3, $4, $5, $6, $7)
+                    ($1, $2, $3, $4, $5, $6, $7, $8)
                     RETURNING *
                     `,
                     [
@@ -972,7 +1096,8 @@ app.post("/api/patient/register", async (req, res) => {
                         phone?.trim() || null,
                         date_of_birth || null,
                         gender || null,
-                        address?.trim() || null
+                        address?.trim() || null,
+                        normalizedCountryOfResidence
                     ]
                 );
 
@@ -1268,87 +1393,10 @@ function authenticateToken(req, res, next) {
 app.post(
     "/api/livekit/token",
     authenticateToken,
-    async (req, res) => {
-
-        try {
-
-            const {
-                roomName,
-                participantName,
-                participantIdentity
-            } = req.body;
-
-            if (!roomName) {
-
-                return res.status(400).json({
-                    message:
-                        "Room name is required."
-                });
-
-            }
-
-            if (
-                !process.env.LIVEKIT_API_KEY ||
-                !process.env.LIVEKIT_API_SECRET ||
-                !process.env.LIVEKIT_URL
-            ) {
-
-                return res.status(500).json({
-                    message:
-                        "LiveKit server credentials are not configured."
-                });
-
-            }
-
-            const identity =
-                participantIdentity ||
-                `user-${req.user.id}`;
-
-            const name =
-                participantName ||
-                req.user.email ||
-                identity;
-
-            const token =
-                new AccessToken(
-                    process.env.LIVEKIT_API_KEY,
-                    process.env.LIVEKIT_API_SECRET,
-                    {
-                        identity: identity,
-                        name: name,
-                        ttl: "2h"
-                    }
-                );
-
-            token.addGrant({
-                roomJoin: true,
-                room: roomName,
-                canPublish: true,
-                canSubscribe: true
-            });
-
-            const jwtToken =
-                await token.toJwt();
-
-            res.json({
-                token: jwtToken,
-                url: process.env.LIVEKIT_URL
-            });
-
-        } catch (error) {
-
-            console.error(
-                "LiveKit token error:",
-                error
-            );
-
-            res.status(500).json({
-                message:
-                    "Failed to generate LiveKit token."
-            });
-
-        }
-
+    (req, res) => {
+        return res.status(410).json({
+            message: "This endpoint has been retired. Use /api/video/token."
+        });
     }
 );
 
@@ -1611,6 +1659,294 @@ async function sendSecurityEmail({
     });
 }
 
+function escapeReceiptHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (character) => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+    })[character]);
+}
+
+async function sendAppointmentPaymentReceiptEmail(receipt) {
+    const transporter = getSecurityMailTransporter();
+    const from = getSecurityMailFrom();
+
+    if (!transporter || !from) {
+        const error = new Error("Receipt email service is not configured.");
+        error.code = "SMTP_NOT_CONFIGURED";
+        throw error;
+    }
+
+    const to = normalizeSecurityEmail(receipt.email);
+
+    if (!isValidSecurityEmail(to)) {
+        throw new Error("Receipt recipient email is invalid.");
+    }
+
+    const patientName = String(receipt.patient_name || "Patient");
+    const paymentReference = String(
+        receipt.transaction_id || `FRANTETT-${receipt.payment_id}`
+    );
+    const amount = `${receipt.currency} ${receipt.amount}`;
+    const appointmentDate = String(receipt.appointment_date || "Not available");
+    const appointmentTime = String(receipt.appointment_time || "Not available");
+    const doctor = String(receipt.doctor || "Not available");
+    const paidAt = receipt.paid_at
+        ? new Date(receipt.paid_at).toLocaleString("en-CA")
+        : "Not available";
+
+    const safe = {
+        patientName: escapeReceiptHtml(patientName),
+        paymentReference: escapeReceiptHtml(paymentReference),
+        amount: escapeReceiptHtml(amount),
+        appointmentDate: escapeReceiptHtml(appointmentDate),
+        appointmentTime: escapeReceiptHtml(appointmentTime),
+        doctor: escapeReceiptHtml(doctor),
+        paidAt: escapeReceiptHtml(paidAt)
+    };
+
+    const subject = `FranTett Healthcare payment receipt - ${paymentReference}`;
+
+    const text = [
+        "FranTett Healthcare",
+        "Your Health, Our Priority",
+        "",
+        "Payment receipt",
+        `Patient: ${patientName}`,
+        `Payment reference: ${paymentReference}`,
+        `Amount paid: ${amount}`,
+        `Payment date: ${paidAt}`,
+        "",
+        "Appointment details",
+        `Doctor: ${doctor}`,
+        `Date: ${appointmentDate}`,
+        `Time: ${appointmentTime}`,
+        "",
+        "Thank you for choosing FranTett Healthcare."
+    ].join("\n");
+
+    const html = `
+        <div style="font-family:Arial,Helvetica,sans-serif;max-width:620px;margin:0 auto;padding:28px;color:#1f2937">
+            <div style="padding:22px;background:#166534;color:#fff;border-radius:12px 12px 0 0">
+                <h1 style="margin:0;font-size:23px">FranTett Healthcare</h1>
+                <p style="margin:6px 0 0">Your Health, Our Priority</p>
+            </div>
+            <div style="border:1px solid #e5e7eb;border-top:0;padding:26px;border-radius:0 0 12px 12px">
+                <h2 style="color:#166534;margin-top:0">Payment receipt</h2>
+                <p>Hello ${safe.patientName},</p>
+                <p>We have received and verified your payment. Here is your receipt:</p>
+                <p><strong>Payment reference:</strong> ${safe.paymentReference}</p>
+                <p><strong>Amount paid:</strong> ${safe.amount}</p>
+                <p><strong>Payment date:</strong> ${safe.paidAt}</p>
+                <hr style="border:0;border-top:1px solid #e5e7eb;margin:22px 0">
+                <h3>Appointment details</h3>
+                <p><strong>Doctor:</strong> ${safe.doctor}</p>
+                <p><strong>Date:</strong> ${safe.appointmentDate}</p>
+                <p><strong>Time:</strong> ${safe.appointmentTime}</p>
+                <p style="margin-top:24px">Thank you for choosing FranTett Healthcare.</p>
+                <p style="font-size:12px;color:#64748b">This is an automated payment receipt. Please do not reply.</p>
+            </div>
+        </div>
+    `;
+
+    return transporter.sendMail({ from, to, subject, text, html });
+}
+async function processAppointmentPaymentReceiptQueue() {
+    if (processAppointmentPaymentReceiptQueue.running) return;
+    processAppointmentPaymentReceiptQueue.running = true;
+
+    try {
+        // Recover stale claims. Exhausted notifications remain Failed and are not retried.
+        await pool.query(`
+            UPDATE appointment_payment_notifications
+            SET status = 'Failed',
+                last_error = CASE
+                    WHEN attempt_count >= 5
+                    THEN 'Receipt retry limit reached after stale Processing claim'
+                    ELSE 'Recovered stale Processing notification'
+                END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE status = 'Processing'
+              AND updated_at < CURRENT_TIMESTAMP - INTERVAL '10 minutes'
+        `);
+
+        const client = await pool.connect();
+        let notification;
+
+        try {
+            await client.query("BEGIN");
+
+            const claim = await client.query(`
+                WITH next_notification AS (
+                    SELECT n.id
+                    FROM appointment_payment_notifications n
+                    JOIN payments p
+                      ON p.id = n.payment_id
+                     AND p.status = 'Paid'
+                     AND p.appointment_id = n.appointment_id
+                    JOIN appointments a
+                      ON a.id = n.appointment_id
+                     AND a.patient_id = p.patient_id
+                    JOIN patients pt
+                      ON pt.id = p.patient_id
+                     AND LOWER(TRIM(pt.email)) = LOWER(TRIM(n.recipient_email))
+                    WHERE n.notification_type = 'Receipt'
+                      AND n.payment_id IS NOT NULL
+                      AND n.attempt_count < 5
+                      AND (
+                          n.status = 'Pending'
+                          OR (
+                              n.status = 'Failed'
+                              AND n.updated_at < CURRENT_TIMESTAMP - INTERVAL '5 minutes'
+                          )
+                      )
+                    ORDER BY n.created_at, n.id
+                    LIMIT 1
+                    FOR UPDATE OF n SKIP LOCKED
+                )
+                UPDATE appointment_payment_notifications n
+                SET status = 'Processing',
+                    attempt_count = n.attempt_count + 1,
+                    last_error = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                FROM next_notification
+                WHERE n.id = next_notification.id
+                RETURNING n.id, n.payment_id, n.appointment_id,
+                          n.recipient_email, n.attempt_count
+            `);
+
+            notification = claim.rows[0] || null;
+            await client.query("COMMIT");
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally {
+            client.release();
+        }
+
+        if (!notification) return;
+
+        let row;
+
+        try {
+            const result = await pool.query(`
+                SELECT
+                    p.id AS payment_id,
+                    p.patient_id,
+                    p.amount,
+                    p.currency,
+                    p.transaction_id,
+                    p.paid_at,
+                    a.appointment_date,
+                    a.appointment_time,
+                    a.doctor,
+                    pt.first_name,
+                    pt.last_name,
+                    pt.email AS patient_email
+                FROM payments p
+                JOIN appointments a
+                  ON a.id = p.appointment_id
+                JOIN patients pt
+                  ON pt.id = p.patient_id
+                WHERE p.id = $1
+                  AND p.status = 'Paid'
+                  AND p.appointment_id = $2
+                  AND a.id = $2
+                  AND a.patient_id = p.patient_id
+                  AND LOWER(TRIM(pt.email)) = LOWER(TRIM($3))
+                LIMIT 1
+            `, [
+                notification.payment_id,
+                notification.appointment_id,
+                notification.recipient_email
+            ]);
+
+            if (!notification.payment_id || result.rows.length === 0) {
+                throw new Error(
+                    "Receipt rejected: payment, appointment, patient, or recipient verification failed."
+                );
+            }
+
+            row = result.rows[0];
+            const email = String(row.patient_email || "").trim().toLowerCase();
+
+            if (!isValidSecurityEmail(email)) {
+                throw new Error("Receipt rejected: patient email is invalid.");
+            }
+
+            await sendAppointmentPaymentReceiptEmail({
+                email,
+                patient_name: [row.first_name, row.last_name]
+                    .filter(Boolean).join(" "),
+                payment_id: row.payment_id,
+                transaction_id: row.transaction_id,
+                amount: row.amount,
+                currency: row.currency,
+                appointment_date: row.appointment_date,
+                appointment_time: row.appointment_time,
+                doctor: row.doctor,
+                paid_at: row.paid_at
+            });
+        } catch (error) {
+            const safeError = String(error.message || "Receipt delivery failed").slice(0, 1000);
+
+            try {
+                await pool.query(`
+                    UPDATE appointment_payment_notifications
+                    SET status = 'Failed',
+                        last_error = $2,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = $1
+                      AND status = 'Processing'
+                `, [notification.id, safeError]);
+            } catch (updateError) {
+                console.error("Could not record receipt failure:", updateError.message);
+            }
+
+            console.error(
+                "Appointment payment receipt failed. Notification:",
+                notification.id,
+                safeError
+            );
+            return;
+        }
+
+        // Email delivery succeeded. Do not mark Failed and retry if this database update fails.
+        try {
+            const sentUpdate = await pool.query(`
+                UPDATE appointment_payment_notifications
+                SET status = 'Sent',
+                    sent_at = CURRENT_TIMESTAMP,
+                    last_error = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = $1
+                  AND status = 'Processing'
+            `, [notification.id]);
+
+            if (sentUpdate.rowCount !== 1) {
+                console.error(
+                    "Receipt email was delivered, but notification status was not updated:",
+                    notification.id
+                );
+                return;
+            }
+
+            console.log("Appointment payment receipt sent. Notification:", notification.id);
+        } catch (updateError) {
+            console.error(
+                "Receipt email was delivered, but recording Sent status failed. Manual review required:",
+                notification.id,
+                updateError.message
+            );
+        }
+    } catch (error) {
+        console.error("Receipt queue worker error:", error.message);
+    } finally {
+        processAppointmentPaymentReceiptQueue.running = false;
+    }
+}
 async function requireDoctorAccount(req, res, next) {
 
     if (!req.user || !req.user.id) {
@@ -1698,6 +2034,509 @@ async function requireDoctorAccount(req, res, next) {
    that patient has an appointment assigned to that doctor.
    ============================================================ */
 
+async function requirePrescriptionPatientAccess(req, res, next) {
+    try {
+        const prescriptionId = parseInt(req.params.id, 10);
+
+        if (isNaN(prescriptionId)) {
+            return res.status(400).json({
+                error: "Invalid prescription ID"
+            });
+        }
+
+        const result = await pool.query(
+            `
+            SELECT patient_id
+            FROM prescriptions
+            WHERE id = $1
+            LIMIT 1
+            `,
+            [prescriptionId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Prescription not found"
+            });
+        }
+
+        const patientId = result.rows[0].patient_id;
+
+        // Staff/admin/nurse users are already authenticated by
+        // requireStaffAccount on the protected prescription routes.
+        if (req.user.role !== "doctor") {
+            req.authorizedPatientId = patientId;
+            return next();
+        }
+
+        // Doctors must have an active Doctor profile.
+        await requireDoctorAccount(req, res, async () => {
+            const accessResult = await pool.query(
+                `
+                SELECT 1
+                FROM appointments
+                WHERE patient_id = $1
+                  AND doctor_id = $2
+                LIMIT 1
+                `,
+                [patientId, req.doctorAccount.doctor_id]
+            );
+
+            if (accessResult.rows.length === 0) {
+                return res.status(403).json({
+                    error: "Access denied: no doctor-patient relationship"
+                });
+            }
+
+            req.authorizedPatientId = patientId;
+            next();
+        });
+    } catch (error) {
+        console.error("Prescription authorization error:", error);
+
+        if (!res.headersSent) {
+            return res.status(500).json({
+                error: "Internal server error"
+            });
+        }
+    }
+}
+async function requirePaymentPatientAccess(req, res, next) {
+    try {
+        let patientId = null;
+
+        // Patient-specific route:
+        // /api/payments/patient/:patientId
+        if (req.params.patientId) {
+            patientId = parseInt(req.params.patientId, 10);
+        }
+
+        // Appointment-specific route:
+        // /api/payments/appointment/:appointmentId
+        if (!patientId && req.params.appointmentId) {
+            const appointmentId =
+                parseInt(req.params.appointmentId, 10);
+
+            if (isNaN(appointmentId)) {
+                return res.status(400).json({
+                    error: "Invalid appointment ID"
+                });
+            }
+
+            const appointmentResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM appointments
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [appointmentId]
+            );
+
+            if (appointmentResult.rows.length === 0) {
+                return res.status(404).json({
+                    error: "Appointment not found"
+                });
+            }
+
+            patientId = appointmentResult.rows[0].patient_id;
+        }
+
+        // Consultation-specific route:
+        // /api/payments/consultation/:consultationId
+        if (!patientId && req.params.consultationId) {
+            const consultationId =
+                parseInt(req.params.consultationId, 10);
+
+            if (isNaN(consultationId)) {
+                return res.status(400).json({
+                    error: "Invalid consultation ID"
+                });
+            }
+
+            const consultationResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM consultations
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [consultationId]
+            );
+
+            if (consultationResult.rows.length === 0) {
+                return res.status(404).json({
+                    error: "Consultation not found"
+                });
+            }
+
+            patientId = consultationResult.rows[0].patient_id;
+        }
+
+        // Payment-specific routes:
+        // /api/payments/mtn/status/:id
+        // and any future payment resource route using /:id
+        if (!patientId && req.params.id) {
+            const paymentId =
+                parseInt(req.params.id, 10);
+
+            if (isNaN(paymentId)) {
+                return res.status(400).json({
+                    error: "Invalid payment ID"
+                });
+            }
+
+            const paymentResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM payments
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [paymentId]
+            );
+
+            if (paymentResult.rows.length === 0) {
+                return res.status(404).json({
+                    error: "Payment not found"
+                });
+            }
+
+            patientId = paymentResult.rows[0].patient_id;
+        }
+
+        // Payment creation routes supply patient_id in the request body.
+        if (!patientId && req.body && req.body.patient_id) {
+            patientId =
+                parseInt(req.body.patient_id, 10);
+        }
+
+        if (!patientId || isNaN(patientId)) {
+            return res.status(400).json({
+                error: "Invalid patient ID"
+            });
+        }
+
+        // Patients may access only their own payment records.
+        if (req.user.account_type === "patient") {
+            if (Number(req.user.id) !== patientId) {
+                return res.status(403).json({
+                    error: "Access denied"
+                });
+            }
+
+            req.authorizedPatientId = patientId;
+            return next();
+        }
+
+        // Doctors may access payments only for patients
+        // with whom they have an appointment relationship.
+        const userRole = String(req.user.role || "").trim().toLowerCase();
+        if (userRole === "doctor") {
+            return requireDoctorAccount(req, res, async () => {
+                const accessResult = await pool.query(
+                    `
+                    SELECT 1
+                    FROM appointments
+                    WHERE patient_id = $1
+                      AND doctor_id = $2
+                    LIMIT 1
+                    `,
+                    [
+                        patientId,
+                        req.doctorAccount.doctor_id
+                    ]
+                );
+
+                if (accessResult.rows.length === 0) {
+                    return res.status(403).json({
+                        error: "Access denied: no doctor-patient relationship"
+                    });
+                }
+
+                req.authorizedPatientId = patientId;
+                next();
+            });
+        }
+
+        // Other authenticated clinical/staff users
+        // require an active staff account.
+        return requireStaffAccount(req, res, () => {
+            req.authorizedPatientId = patientId;
+            next();
+        });
+
+    } catch (error) {
+        console.error("Payment authorization error:", error);
+
+        if (!res.headersSent) {
+            return res.status(500).json({
+                error: "Internal server error"
+            });
+        }
+    }
+}
+
+async function requirePaymentReferenceIntegrity(
+    req,
+    res,
+    patientId,
+    appointmentId,
+    consultationId
+) {
+    try {
+        const parsedPatientId = parseInt(patientId, 10);
+
+        if (!parsedPatientId || isNaN(parsedPatientId)) {
+            return res.status(400).json({
+                error: "Invalid patient ID."
+            });
+        }
+
+        if (
+            (appointmentId === undefined || appointmentId === null || appointmentId === "") &&
+            (consultationId === undefined || consultationId === null || consultationId === "")
+        ) {
+            return res.status(400).json({
+                error: "An appointment ID or consultation ID is required."
+            });
+        }
+
+        let parsedAppointmentId = null;
+        let parsedConsultationId = null;
+
+        if (
+            appointmentId !== undefined &&
+            appointmentId !== null &&
+            appointmentId !== ""
+        ) {
+            parsedAppointmentId = parseInt(appointmentId, 10);
+
+            if (!parsedAppointmentId || isNaN(parsedAppointmentId)) {
+                return res.status(400).json({
+                    error: "Invalid appointment ID."
+                });
+            }
+
+            const appointmentResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM appointments
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [parsedAppointmentId]
+            );
+
+            if (appointmentResult.rows.length === 0) {
+                return res.status(404).json({
+                    error: "Appointment not found."
+                });
+            }
+
+            if (
+                Number(appointmentResult.rows[0].patient_id) !==
+                parsedPatientId
+            ) {
+                return res.status(400).json({
+                    error: "Appointment does not belong to the specified patient."
+                });
+            }
+        }
+
+        if (
+            consultationId !== undefined &&
+            consultationId !== null &&
+            consultationId !== ""
+        ) {
+            parsedConsultationId = parseInt(consultationId, 10);
+
+            if (!parsedConsultationId || isNaN(parsedConsultationId)) {
+                return res.status(400).json({
+                    error: "Invalid consultation ID."
+                });
+            }
+
+            const consultationResult = await pool.query(
+                `
+                SELECT patient_id, appointment_id
+                FROM consultations
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [parsedConsultationId]
+            );
+
+            if (consultationResult.rows.length === 0) {
+                return res.status(404).json({
+                    error: "Consultation not found."
+                });
+            }
+
+            const consultation =
+                consultationResult.rows[0];
+
+            if (
+                Number(consultation.patient_id) !==
+                parsedPatientId
+            ) {
+                return res.status(400).json({
+                    error: "Consultation does not belong to the specified patient."
+                });
+            }
+
+            if (
+                parsedAppointmentId !== null &&
+                (
+                    consultation.appointment_id === null ||
+                    Number(consultation.appointment_id) !==
+                    parsedAppointmentId
+                )
+            ) {
+                return res.status(400).json({
+                    error: "Consultation does not belong to the specified appointment."
+                });
+            }
+        }
+
+        return true;
+
+    } catch (error) {
+        console.error(
+            "Payment reference integrity validation error:",
+            error
+        );
+
+        if (!res.headersSent) {
+            res.status(500).json({
+                error: "Unable to validate payment references."
+            });
+        }
+
+        return false;
+    }
+}
+
+async function createPaymentWithoutDuplicate(paymentValues) {
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+        await client.query("BEGIN");
+        transactionStarted = true;
+
+        const [patientId, appointmentId, consultationId] = paymentValues;
+        const lockKeys = [];
+
+        if (appointmentId !== null && appointmentId !== undefined) {
+            lockKeys.push(
+                `frantett-payment:patient:${patientId}:appointment:${appointmentId}`
+            );
+        }
+
+        if (consultationId !== null && consultationId !== undefined) {
+            lockKeys.push(
+                `frantett-payment:patient:${patientId}:consultation:${consultationId}`
+            );
+        }
+
+        lockKeys.sort();
+
+        for (const lockKey of lockKeys) {
+            await client.query(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                [lockKey]
+            );
+        }
+
+        if (lockKeys.length > 0) {
+            const existingPayment = await client.query(
+                `
+                SELECT id, status, appointment_id, consultation_id
+                FROM payments
+                WHERE patient_id = $1
+                  AND status IN ('Pending', 'Paid')
+                  AND (
+                      ($2::bigint IS NOT NULL AND appointment_id = $2)
+                      OR
+                      ($3::bigint IS NOT NULL AND consultation_id = $3)
+                  )
+                ORDER BY created_at DESC
+                LIMIT 1
+                `,
+                [patientId, appointmentId || null, consultationId || null]
+            );
+
+            if (existingPayment.rows.length > 0) {
+                await client.query("ROLLBACK");
+                transactionStarted = false;
+
+                return {
+                    duplicate: true,
+                    existingPayment: existingPayment.rows[0]
+                };
+            }
+        }
+
+        const paymentResult = await client.query(
+            `
+            INSERT INTO payments (
+                patient_id, appointment_id, consultation_id,
+                amount, currency, payment_method, payment_provider,
+                status, description
+            )
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+            RETURNING *
+            `,
+            paymentValues
+        );
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        return {
+            duplicate: false,
+            payment: paymentResult.rows[0]
+        };
+
+    } catch (error) {
+        if (transactionStarted) {
+            await client.query("ROLLBACK").catch(() => {});
+        }
+        throw error;
+
+    } finally {
+        client.release();
+    }
+}
+async function requirePaymentStaffAccess(req, res, next) {
+    try {
+        // Ordinary patients must never change payment status.
+        if (req.user.account_type === "patient") {
+            return res.status(403).json({
+                error: "Access denied"
+            });
+        }
+
+        // Doctors may update payment status only for their patients.
+        const userRole = String(req.user.role || "").trim().toLowerCase();
+        if (userRole === "doctor") {
+            return requirePaymentPatientAccess(req, res, next);
+        }
+
+        // Other authenticated clinical/staff users require an active staff account.
+        return requireStaffAccount(req, res, next);
+
+    } catch (error) {
+        console.error("Payment staff authorization error:", error);
+
+        if (!res.headersSent) {
+            return res.status(500).json({
+                error: "Internal server error"
+            });
+        }
+    }
+}
 async function requireDoctorPatientAccess(req, res, next) {
 
     /*
@@ -1864,6 +2703,62 @@ async function requireStaffAccount(req, res, next) {
     }
 }
 
+function requireContactMessageAccess(req, res, next) {
+
+    const role =
+        String(
+            req.staffAccount?.role ||
+            req.user?.role ||
+            ""
+        ).trim().toLowerCase();
+
+    const isAdministrator =
+        req.user?.isAdmin === true ||
+        role === "admin";
+
+    const isAllowedStaffRole =
+        role === "staff" ||
+        role === "reception" ||
+        role === "receptionist";
+
+    if (!isAdministrator && !isAllowedStaffRole) {
+
+        return res.status(403).json({
+            message:
+                "Contact message access required."
+        });
+    }
+
+    next();
+}
+
+function requireReportsCollectionAccess(req, res, next) {
+
+    const role =
+        String(
+            req.staffAccount?.role ||
+            req.user?.role ||
+            ""
+        ).toLowerCase();
+
+    const isAdministrator =
+        req.user?.isAdmin === true ||
+        role === "admin";
+
+    const isAllowedStaffRole =
+        role === "staff" ||
+        role === "nurse";
+
+    if (!isAdministrator && !isAllowedStaffRole) {
+
+        return res.status(403).json({
+            message:
+                "Staff reports access required."
+        });
+    }
+
+    next();
+}
 async function createSecurityVerificationCode({
     userId,
     purpose,
@@ -3848,6 +4743,7 @@ app.get(
                     `
                     SELECT
                         id,
+                        patient_id,
                         original_filename,
                         stored_filename,
                         mime_type,
@@ -3867,6 +4763,73 @@ app.get(
 
             const document =
                 result.rows[0];
+
+            const userRole =
+                String(req.staffAccount?.role || "")
+                    .trim()
+                    .toLowerCase();
+
+            const isAdministrator =
+                req.user?.isAdmin === true ||
+                userRole === "admin";
+
+            const isAllowedStaffRole =
+                userRole === "staff" ||
+                userRole === "nurse";
+
+            const isDoctor =
+                userRole === "doctor";
+
+            if (
+                !isAdministrator &&
+                !isAllowedStaffRole &&
+                !isDoctor
+            ) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to view this patient's document."
+                });
+            }
+
+            if (isDoctor) {
+
+                let verificationComplete = false;
+
+                await requireDoctorAccount(
+                    req,
+                    res,
+                    () => {
+                        verificationComplete = true;
+                    }
+                );
+
+                if (!verificationComplete) {
+                    return;
+                }
+
+                const accessResult =
+                    await pool.query(
+                        `
+                        SELECT 1
+                        FROM appointments
+                        WHERE patient_id = $1
+                        AND doctor_id = $2
+                        LIMIT 1
+                        `,
+                        [
+                            document.patient_id,
+                            req.doctorAccount.doctor_id
+                        ]
+                    );
+
+                if (accessResult.rows.length === 0) {
+                    return res.status(403).json({
+                        message:
+                            "You are not authorized to view this patient's document."
+                    });
+                }
+            }
+
 
             const filePath =
                 path.join(
@@ -4181,6 +5144,29 @@ app.delete(
                     .trim()
                     .toLowerCase();
 
+
+
+            const isAdministrator =
+                req.user?.isAdmin === true ||
+                userRole === "admin";
+
+            const isAllowedStaffRole =
+                userRole === "staff" ||
+                userRole === "nurse";
+
+            const isDoctor =
+                userRole === "doctor";
+
+            if (
+                !isAdministrator &&
+                !isAllowedStaffRole &&
+                !isDoctor
+            ) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to delete this patient's document."
+                });
+            }
             if (userRole === "doctor") {
 
                 let verificationComplete = false;
@@ -4527,6 +5513,34 @@ function optionalAuthenticatePatient(
 // ==========================================
 
 // GET ALL DOCTORS
+
+async function requireDoctorManagementAccess(req, res, next) {
+
+    const role =
+        String(
+            req.staffAccount?.role ||
+            req.user?.role ||
+            ""
+        ).trim().toLowerCase();
+
+    const isAdministrator =
+        req.user?.isAdmin === true ||
+        role === "admin";
+
+    const isAllowedStaffRole =
+        role === "staff";
+
+    if (!isAdministrator && !isAllowedStaffRole) {
+
+        return res.status(403).json({
+            message:
+                "Doctor management access required."
+        });
+    }
+
+    next();
+}
+
 app.get("/api/doctors", async (req, res) => {
 
     try {
@@ -4618,6 +5632,7 @@ app.post(
     "/api/doctors",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -4703,6 +5718,7 @@ app.put(
     "/api/doctors/:id",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -4792,6 +5808,7 @@ app.patch(
     "/api/doctors/:id/status",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -4863,6 +5880,7 @@ app.delete(
     "/api/doctors/:id",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -4961,6 +5979,7 @@ app.post(
     "/api/doctors/:id/availability",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -5049,6 +6068,7 @@ app.delete(
     "/api/doctors/:doctorId/availability/:availabilityId",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -5137,6 +6157,7 @@ app.post(
     "/api/doctors/:id/leave-days",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -5214,6 +6235,7 @@ app.delete(
     "/api/doctors/:doctorId/leave-days/:leaveId",
     authenticateToken,
     requireStaffAccount,
+    requireDoctorManagementAccess,
     async (req, res) => {
 
     try {
@@ -5407,11 +6429,28 @@ app.post(
     name,
     email,
     phone,
+    address,
     doctor,
     appointment_date,
     appointment_time,
-    reason
+    reason,
+    appointment_type,
+    country_of_residence
 } = req.body;
+            const validAppointmentTypes = [
+                "General consultation",
+                "Follow-up consultation",
+                "Specialist consultation",
+                "Paediatric consultation",
+                "Other"
+            ];
+
+            if (!validAppointmentTypes.includes(appointment_type)) {
+                return res.status(400).json({
+                    message: "Please select a valid appointment category."
+                });
+            }
+
 
 /*
  * For an authenticated patient, use the verified
@@ -5428,7 +6467,10 @@ if (req.patient?.id) {
                 first_name,
                 last_name,
                 email,
-                phone
+                phone,
+                address,
+                
+                country_of_residence
             FROM patients
             WHERE id = $1
             LIMIT 1
@@ -5457,6 +6499,10 @@ if (req.patient?.id) {
 
     phone =
         authenticatedPatient.phone || "";
+    address =
+        String(authenticatedPatient.address || "").trim() || address || "";
+    country_of_residence =
+        String(authenticatedPatient.country_of_residence || "").trim() || country_of_residence || "";
 }
 
             if (
@@ -5473,6 +6519,19 @@ if (req.patient?.id) {
                 });
 
             }
+
+            address = typeof address === "string" ? address.trim() : "";
+
+            const normalizedCountry =
+                normalizeCountryOfResidence(country_of_residence);
+
+            if (!normalizedCountry) {
+                return res.status(400).json({
+                    message: "Please provide a valid country of residence."
+                });
+            }
+
+            country_of_residence = normalizedCountry;
 
             // ----------------------------------
             // VALIDATE DOCTOR SCHEDULE
@@ -5643,6 +6702,27 @@ if (req.patient?.id) {
 
             let patient = null;
 
+            // Authenticated patients must retain their verified patient record.
+            if (req.patient?.id) {
+                const authenticatedPatientRecord =
+                    await client.query(
+                        `SELECT *
+                         FROM patients
+                         WHERE id = $1
+                         LIMIT 1`,
+                        [req.patient.id]
+                    );
+
+                if (authenticatedPatientRecord.rows.length === 0) {
+                    await client.query("ROLLBACK");
+                    return res.status(404).json({
+                        message: "Authenticated patient record not found."
+                    });
+                }
+
+                patient = authenticatedPatientRecord.rows[0];
+            }
+
             const nameParts =
                 name.trim().split(/\s+/);
 
@@ -5653,6 +6733,7 @@ if (req.patient?.id) {
                 nameParts.join(" ") || "Unknown";
 
             // Find patient by email
+            if (!patient) {
             const patientByEmail =
                 await client.query(
                     `SELECT *
@@ -5666,6 +6747,8 @@ if (req.patient?.id) {
 
                 patient =
                     patientByEmail.rows[0];
+
+            }
 
             }
 
@@ -5701,14 +6784,18 @@ if (req.patient?.id) {
                             last_name = $2,
                             email = COALESCE($3, email),
                             phone = COALESCE($4, phone),
+                            address = COALESCE(NULLIF(BTRIM(address), ''), $5),
+                            country_of_residence = COALESCE(NULLIF(BTRIM(country_of_residence), ''), $6),
                             updated_at = CURRENT_TIMESTAMP
-                         WHERE id = $5
+                         WHERE id = $7
                          RETURNING *`,
                         [
                             firstName,
                             lastName,
                             email || null,
                             phone || null,
+                            address || null,
+                            country_of_residence,
                             patient.id
                         ]
                     );
@@ -5726,21 +6813,27 @@ if (req.patient?.id) {
                             first_name,
                             last_name,
                             email,
-                            phone
+                            phone,
+                            address,
+                            country_of_residence
                         )
                         VALUES
                         (
                             $1,
                             $2,
                             $3,
-                            $4
+                            $4,
+                            $5,
+                            $6
                         )
                         RETURNING *`,
                         [
                             firstName,
                             lastName,
                             email || null,
-                            phone || null
+                            phone || null,
+                            address || null,
+                            country_of_residence
                         ]
                     );
 
@@ -5770,7 +6863,8 @@ const appointmentResult =
             reason,
             patient_id,
             meeting_room,
-            meeting_provider
+            meeting_provider,
+            appointment_type
         )
         VALUES
         (
@@ -5784,7 +6878,8 @@ const appointmentResult =
             $8,
             $9,
             $10,
-            $11
+            $11,
+            $12
         )
         RETURNING *`,
         [
@@ -5798,11 +6893,86 @@ const appointmentResult =
             reason,
             patient.id,
             meetingRoom,
-            "livekit"
+            "livekit",
+            appointment_type
         ]
     );
 
-                await client.query("COMMIT");
+                                // CREATE PENDING PAYMENT AND SECURE GUEST PAYMENT LINK
+                const appointment = appointmentResult.rows[0];
+
+                const paymentCountry =
+                    normalizeCountryOfResidence(patient.country_of_residence);
+
+                const isGhanaianPayment = paymentCountry === "Ghana";
+                const paymentAmount = isGhanaianPayment ? "100.00" : "100.00";
+                const paymentCurrency = isGhanaianPayment ? "GHS" : "CAD";
+                const paymentProvider = isGhanaianPayment ? "mtn_momo" : "stripe";
+                const paymentMethod = isGhanaianPayment ? "mobile_money" : "card";
+
+                const paymentResult = await client.query(
+                    `INSERT INTO payments
+                    (
+                        patient_id,
+                        appointment_id,
+                        amount,
+                        currency,
+                        payment_method,
+                        payment_provider,
+                        status,
+                        description
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, 'Pending', $7)
+                    RETURNING id, amount, currency, payment_provider, status`,
+                    [
+                        patient.id,
+                        appointment.id,
+                        paymentAmount,
+                        paymentCurrency,
+                        paymentMethod,
+                        paymentProvider,
+                        "Appointment payment"
+                    ]
+                );
+
+                const guestPaymentToken =
+                    crypto.randomBytes(32).toString("hex");
+
+                const guestPaymentTokenHash =
+                    crypto.createHash("sha256")
+                        .update(guestPaymentToken)
+                        .digest("hex");
+
+                const guestPaymentExpiry =
+                    new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+                await client.query(
+                    `INSERT INTO appointment_payment_links
+                    (
+                        appointment_id,
+                        patient_id,
+                        payment_id,
+                        token_hash,
+                        expires_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5)`,
+                    [
+                        appointment.id,
+                        patient.id,
+                        paymentResult.rows[0].id,
+                        guestPaymentTokenHash,
+                        guestPaymentExpiry
+                    ]
+                );
+
+                const frontendBaseUrl =
+                    (process.env.FRANTETT_FRONTEND_URL ||
+                     `${req.protocol}://${req.get("host")}`)
+                        .replace(/\/+$/, "");
+
+                const guestPaymentUrl =
+                    `${frontendBaseUrl}/guest-payment.html?token=${encodeURIComponent(guestPaymentToken)}`;
+await client.query("COMMIT");
 
             console.log("New Patient:");
             console.log(patient);
@@ -5816,7 +6986,15 @@ const appointmentResult =
                 appointment:
                     appointmentResult.rows[0],
                 patient:
-                    patient
+                    patient,
+                payment: {
+                    id: paymentResult.rows[0].id,
+                    amount: paymentResult.rows[0].amount,
+                    currency: paymentResult.rows[0].currency,
+                    provider: paymentResult.rows[0].payment_provider,
+                    status: paymentResult.rows[0].status
+                },
+                payment_url: guestPaymentUrl
             });
 
         } catch (error) {
@@ -5844,15 +7022,135 @@ const appointmentResult =
     }
 );
 
+
+// ==========================================
+// GUEST PAYMENT - GET PAYMENT DETAILS
+// ==========================================
+app.get("/api/guest-payments/:token", async (req, res) => {
+    try {
+        const token = String(req.params.token || "").trim();
+
+        if (!/^[a-f0-9]{64}$/i.test(token)) {
+            return res.status(400).json({
+                error: "Invalid payment link."
+            });
+        }
+
+        const tokenHash = crypto
+            .createHash("sha256")
+            .update(token)
+            .digest("hex");
+
+        const result = await pool.query(
+            `
+            SELECT
+                l.id AS link_id,
+                l.expires_at,
+                p.id AS payment_id,
+                p.amount,
+                p.currency,
+                p.payment_provider,
+                p.status,
+                pt.phone
+            FROM appointment_payment_links l
+            INNER JOIN payments p
+                ON p.id = l.payment_id
+               AND p.patient_id = l.patient_id
+               AND p.appointment_id = l.appointment_id
+            INNER JOIN appointments a
+                ON a.id = l.appointment_id
+               AND a.patient_id = l.patient_id
+            INNER JOIN patients pt
+                ON pt.id = l.patient_id
+            WHERE l.token_hash = $1
+              AND l.used_at IS NULL
+              AND l.expires_at > CURRENT_TIMESTAMP
+            LIMIT 1
+            `,
+            [tokenHash]
+        );
+
+        if (result.rows.length !== 1) {
+            return res.status(404).json({
+                error: "This payment link is invalid, expired or already used."
+            });
+        }
+
+        const payment = result.rows[0];
+        const phone = String(payment.phone || "").replace(/\s+/g, "");
+        const phoneMasked = phone.length > 4
+            ? "*".repeat(Math.min(phone.length - 4, 12)) + phone.slice(-4)
+            : (phone ? "****" : "");
+
+        return res.json({
+            payment: {
+                amount: payment.amount,
+                currency: String(payment.currency || "").toUpperCase(),
+                provider: payment.payment_provider,
+                status: payment.status,
+                phone_masked: phoneMasked,
+                requires_phone_confirmation:
+                    payment.payment_provider === "mtn_momo",
+                can_pay: payment.status === "Pending"
+            }
+        });
+
+    } catch (error) {
+        console.error("Guest payment details error:", error.message);
+
+        return res.status(500).json({
+            error: "Unable to retrieve payment details."
+        });
+    }
+});
 // ==========================================
 // GET ALL APPOINTMENTS
 // STAFF ONLY
 // ==========================================
 
+async function requireAppointmentCollectionAccess(req, res, next) {
+
+    const role =
+        String(
+            req.staffAccount?.role ||
+            req.user?.role ||
+            ""
+        )
+            .trim()
+            .toLowerCase();
+
+    const isAdministrator =
+        req.user?.isAdmin === true ||
+        role === "admin";
+
+    const isAllowedStaffRole =
+        role === "staff" ||
+        role === "nurse";
+
+    const isDoctor =
+        role === "doctor";
+
+    if (
+        !isAdministrator &&
+        !isAllowedStaffRole &&
+        !isDoctor
+    ) {
+
+        return res.status(403).json({
+            message:
+                "Appointment collection access required."
+        });
+    }
+
+    next();
+
+}
+
 app.get(
     "/api/appointments",
     authenticateToken,
     requireStaffAccount,
+    requireAppointmentCollectionAccess,
     async (req, res) => {
 
         try { 
@@ -5986,7 +7284,7 @@ app.get(
 app.put(
     "/api/appointments/:id",
     authenticateToken,
-    requireStaffAccount,
+    requireRecordAccess({ resource: "appointment", mode: "write" }),
     async (req, res) => {
 
         const appointmentId =
@@ -6027,59 +7325,7 @@ app.put(
 
         }
 
-        // Appointment doctor authorization
-        const userRole =
-            String(req.user?.role || "")
-                .trim()
-                .toLowerCase();
-
-        if (userRole === "doctor") {
-            if (!req.doctorAccount || !req.doctorAccount.doctor_id) {
-                let verificationComplete = false;
-
-                await requireDoctorAccount(req, res, () => {
-                    verificationComplete = true;
-                });
-
-                if (!verificationComplete) {
-                    return;
-                }
-            }
-
-            const appointmentAccessResult =
-                await pool.query(
-                    `
-                    SELECT
-                        patient_id,
-                        doctor_id
-                    FROM appointments
-                    WHERE id = $1
-                    LIMIT 1
-                    `,
-                    [appointmentId]
-                );
-
-            if (appointmentAccessResult.rows.length === 0) {
-                return res.status(404).json({
-                    message:
-                        "Appointment not found."
-                });
-            }
-
-            const appointmentDoctorId =
-                appointmentAccessResult.rows[0].doctor_id;
-
-            if (
-                String(appointmentDoctorId) !==
-                String(req.doctorAccount.doctor_id)
-            ) {
-                return res.status(403).json({
-                    message:
-                        "You are not authorized to update this appointment."
-                });
-            }
-        }
-        try {
+                try {
 
             const client =
                 await pool.connect();
@@ -6087,6 +7333,49 @@ app.put(
             try {
 
                 await client.query("BEGIN");
+
+                if (status === "Confirmed") {
+                    const confirmationCheck = await client.query(
+                        `
+                        SELECT
+                            appointment_type,
+                            EXISTS (
+                                SELECT 1
+                                FROM payments
+                                WHERE appointment_id = $1
+                                  AND status = 'Paid'
+                            ) AS has_paid_payment
+                        FROM appointments
+                        WHERE id = $1
+                        FOR UPDATE
+                        `,
+                        [appointmentId]
+                    );
+
+                    if (confirmationCheck.rows.length > 0) {
+                        const category = String(
+                            confirmationCheck.rows[0].appointment_type || ""
+                        ).trim();
+
+                        const requiresPaymentBeforeConfirmation = [
+                            "General consultation",
+                            "Specialist consultation",
+                            "Paediatric consultation"
+                        ].includes(category);
+
+                        if (
+                            requiresPaymentBeforeConfirmation &&
+                            !confirmationCheck.rows[0].has_paid_payment
+                        ) {
+                            await client.query("ROLLBACK");
+
+                            return res.status(409).json({
+                                message:
+                                    "Payment must be completed before this appointment can be confirmed."
+                            });
+                        }
+                    }
+                }
 
                 const appointmentResult =
                     await client.query(
@@ -6241,9 +7530,46 @@ app.put(
 // STAFF ONLY
 // ==========================================
 
+async function requireAppointmentStatusAccess(req, res, next) {
+
+    const role =
+        String(
+            req.staffAccount?.role ||
+            req.user?.role ||
+            ""
+        )
+            .trim()
+            .toLowerCase();
+
+    const isAdministrator =
+        req.user?.isAdmin === true ||
+        role === "admin";
+
+    const isAllowedStaffRole =
+        role === "staff" ||
+        role === "nurse";
+
+    if (
+        !isAdministrator &&
+        !isAllowedStaffRole
+    ) {
+
+        return res.status(403).json({
+            message:
+                "Staff appointment status access required."
+        });
+    }
+
+    return requireStaffAccount(
+        req,
+        res,
+        next
+    );
+}
 app.put(
     "/api/appointments/:id/status",
     authenticateToken,
+    requireAppointmentStatusAccess,
     async (req, res) => {
 
         const appointmentId =
@@ -6344,7 +7670,7 @@ app.put(
 app.get(
     "/api/appointments/:id",
     authenticateToken,
-    requireStaffAccount,
+    requireRecordAccess({ resource: "appointment", mode: "read" }),
     async (req, res) => {
 
         try {
@@ -6412,62 +7738,10 @@ app.get(
 app.delete(
     "/api/appointments/:id",
     authenticateToken,
-    requireStaffAccount,
+    requireRecordAccess({ resource: "appointment", mode: "delete" }),
     async (req, res) => {
 
-        // Appointment doctor authorization
-        const userRole =
-            String(req.user?.role || "")
-                .trim()
-                .toLowerCase();
-
-        if (userRole === "doctor") {
-            if (!req.doctorAccount || !req.doctorAccount.doctor_id) {
-                let verificationComplete = false;
-
-                await requireDoctorAccount(req, res, () => {
-                    verificationComplete = true;
-                });
-
-                if (!verificationComplete) {
-                    return;
-                }
-            }
-
-            const appointmentAccessResult =
-                await pool.query(
-                    `
-                    SELECT
-                        patient_id,
-                        doctor_id
-                    FROM appointments
-                    WHERE id = $1
-                    LIMIT 1
-                    `,
-                    [req.params.id]
-                );
-
-            if (appointmentAccessResult.rows.length === 0) {
-                return res.status(404).json({
-                    message:
-                        "Appointment not found."
-                });
-            }
-
-            const appointmentDoctorId =
-                appointmentAccessResult.rows[0].doctor_id;
-
-            if (
-                String(appointmentDoctorId) !==
-                String(req.doctorAccount.doctor_id)
-            ) {
-                return res.status(403).json({
-                    message:
-                        "You are not authorized to delete this appointment."
-                });
-            }
-        }
-        try {
+                try {
 
             const { id } =
                 req.params;
@@ -6604,16 +7878,41 @@ app.post(
 app.get(
     "/api/patients",
     authenticateToken,
+    requirePatientListAccess,
     async (req, res) => {
 
         try {
 
-            const result =
-                await pool.query(
-                    `SELECT *
-                     FROM patients
-                     ORDER BY created_at DESC`
-                );
+            let result;
+
+            if (
+                String(req.user.role || "")
+                    .trim()
+                    .toLowerCase() === "doctor"
+            ) {
+
+                result =
+                    await pool.query(
+                        `
+                        SELECT DISTINCT p.*
+                        FROM patients p
+                        INNER JOIN appointments a
+                            ON a.patient_id = p.id
+                        WHERE a.doctor_id = $1
+                        ORDER BY p.created_at DESC
+                        `,
+                        [req.doctorAccount.doctor_id]
+                    );
+
+            } else {
+
+                result =
+                    await pool.query(
+                        `SELECT *
+                         FROM patients
+                         ORDER BY created_at DESC`
+                    );
+            }
 
             res.json(
                 result.rows
@@ -6644,7 +7943,7 @@ app.get(
 app.get(
     "/api/patients/:id",
     authenticateToken,
-    requireDoctorPatientAccess,
+    requireRecordAccess({ patientParam: "id", mode: "read" }),
     async (req, res) => {
 
         try {
@@ -6699,6 +7998,10 @@ app.get(
 app.get(
     "/api/patients/:id/appointments",
     authenticateToken,
+    requireRecordAccess({
+        patientParam: "id",
+        mode: "read"
+    }),
     async (req, res) => {
 
         const patientId =
@@ -6714,31 +8017,85 @@ app.get(
 
         try {
 
-            const result = await pool.query(
-                `
-                SELECT
-                    id,
-                    patient_id,
-                    name,
-                    email,
-                    phone,
-                    doctor,
-                    appointment_date,
-                    appointment_time,
-                    reason,
-                    status,
-                    created_at
+            let result;
 
-                FROM appointments
+            if (
+                String(req.user.role || "")
+                    .trim()
+                    .toLowerCase() === "doctor"
+            ) {
 
-                WHERE patient_id = $1
+                result = await pool.query(
+                    `
+                    SELECT
+                        id,
+                        patient_id,
+                        name,
+                        email,
+                        phone,
+                        doctor,
+                        appointment_date,
+                        appointment_time,
+                        reason,
+                        appointment_type,
+                        (
+                            SELECT pay.status
+                            FROM payments pay
+                            WHERE pay.appointment_id = appointments.id
+                            ORDER BY pay.created_at DESC, pay.id DESC
+                            LIMIT 1
+                        ) AS payment_status,
+                        status,
+                        created_at
 
-                ORDER BY
-                    appointment_date DESC,
-                    appointment_time DESC
-                `,
-                [patientId]
-            );
+                    FROM appointments
+
+                    WHERE patient_id = $1
+                      AND doctor_id = $2
+
+                    ORDER BY
+                        appointment_date DESC,
+                        appointment_time DESC
+                    `,
+                    [patientId, req.doctorAccount.doctor_id]
+                );
+
+            } else {
+
+                result = await pool.query(
+                    `
+                    SELECT
+                        id,
+                        patient_id,
+                        name,
+                        email,
+                        phone,
+                        doctor,
+                        appointment_date,
+                        appointment_time,
+                        reason,
+                        appointment_type,
+                        (
+                            SELECT pay.status
+                            FROM payments pay
+                            WHERE pay.appointment_id = appointments.id
+                            ORDER BY pay.created_at DESC, pay.id DESC
+                            LIMIT 1
+                        ) AS payment_status,
+                        status,
+                        created_at
+
+                    FROM appointments
+
+                    WHERE patient_id = $1
+
+                    ORDER BY
+                        appointment_date DESC,
+                        appointment_time DESC
+                    `,
+                    [patientId]
+                );
+            }
 
             res.json(result.rows);
 
@@ -6771,8 +8128,7 @@ app.get(
 app.get(
     "/api/patients/:id/consultations",
     authenticateToken,
-    requireStaffAccount,
-    requireDoctorPatientAccess,
+    requireRecordAccess({ patientParam: "id", mode: "read" }),
     async (req, res) => {
 
         const patientId =
@@ -6870,6 +8226,7 @@ app.get(
      "/api/consultations",
      authenticateToken,
      requireStaffAccount,
+     requireReportsCollectionAccess,
      async (req, res) => {
 
          try {
@@ -6920,6 +8277,10 @@ app.get(
     "/api/consultations/:id",
     authenticateToken,
     requireStaffAccount,
+    requireRecordAccess({
+        resource: "consultation",
+        mode: "read"
+    }),
     async (req, res) => {
 
         const consultationId =
@@ -7020,8 +8381,7 @@ app.get(
 app.post(
     "/api/patients/:id/consultations",
     authenticateToken,
-    requireStaffAccount,
-    requireDoctorPatientAccess,
+    requireRecordAccess({ patientParam: "id", mode: "write" }),
     async (req, res) => {
 
         const patientId =
@@ -7298,7 +8658,10 @@ if (
 app.put(
     "/api/consultations/:id",
     authenticateToken,
-    requireStaffAccount,
+    requireRecordAccess({
+        resource: "consultation",
+        mode: "write"
+    }),
     async (req, res) => {
 
         const consultationId =
@@ -7350,64 +8713,6 @@ bmi,
             follow_up_date
 
         } = req.body;
-
-
-        // Consultation doctor-patient authorization
-        const userRole = String(req.user?.role || "").trim().toLowerCase();
-
-        if (userRole === "doctor") {
-            if (!req.doctorAccount || !req.doctorAccount.doctor_id) {
-                let verificationComplete = false;
-
-                await requireDoctorAccount(req, res, () => {
-                    verificationComplete = true;
-                });
-
-                if (!verificationComplete) {
-                    return;
-                }
-            }
-
-            const consultationAccessResult = await pool.query(
-                `
-                SELECT patient_id
-                FROM consultations
-                WHERE id = $1
-                LIMIT 1
-                `,
-                [consultationId]
-            );
-
-            if (consultationAccessResult.rows.length === 0) {
-                return res.status(404).json({
-                    message: "Consultation not found."
-                });
-            }
-
-            const consultationPatientId =
-                consultationAccessResult.rows[0].patient_id;
-
-            const accessResult = await pool.query(
-                `
-                SELECT 1
-                FROM appointments
-                WHERE patient_id = $1
-                  AND doctor_id = $2
-                LIMIT 1
-                `,
-                [
-                    consultationPatientId,
-                    req.doctorAccount?.doctor_id
-                ]
-            );
-
-            if (accessResult.rows.length === 0) {
-                return res.status(403).json({
-                    message:
-                        "You are not authorized to update this patient's consultation."
-                });
-            }
-        }
         try {
 
             const result =
@@ -7538,7 +8843,10 @@ consultationId
 app.delete(
     "/api/consultations/:id",
     authenticateToken,
-    requireStaffAccount,
+    requireRecordAccess({
+        resource: "consultation",
+        mode: "delete"
+    }),
     async (req, res) => {
 
         const consultationId =
@@ -7551,63 +8859,6 @@ app.delete(
                     "Invalid consultation ID."
             });
 
-        }
-
-        // Consultation doctor-patient authorization
-        const userRole = String(req.user?.role || "").trim().toLowerCase();
-
-        if (userRole === "doctor") {
-            if (!req.doctorAccount || !req.doctorAccount.doctor_id) {
-                let verificationComplete = false;
-
-                await requireDoctorAccount(req, res, () => {
-                    verificationComplete = true;
-                });
-
-                if (!verificationComplete) {
-                    return;
-                }
-            }
-
-            const consultationAccessResult = await pool.query(
-                `
-                SELECT patient_id
-                FROM consultations
-                WHERE id = $1
-                LIMIT 1
-                `,
-                [consultationId]
-            );
-
-            if (consultationAccessResult.rows.length === 0) {
-                return res.status(404).json({
-                    message: "Consultation not found."
-                });
-            }
-
-            const consultationPatientId =
-                consultationAccessResult.rows[0].patient_id;
-
-            const accessResult = await pool.query(
-                `
-                SELECT 1
-                FROM appointments
-                WHERE patient_id = $1
-                  AND doctor_id = $2
-                LIMIT 1
-                `,
-                [
-                    consultationPatientId,
-                    req.doctorAccount?.doctor_id
-                ]
-            );
-
-            if (accessResult.rows.length === 0) {
-                return res.status(403).json({
-                    message:
-                        "You are not authorized to delete this patient's consultation."
-                });
-            }
         }
         try {
 
@@ -7666,9 +8917,85 @@ app.delete(
 // STAFF ONLY
 // ==========================================
 
+/*
+ * PATIENT CREATION ACCESS
+ * Authorized clinical staff may create patient records.
+ * Doctors do not require an existing appointment because
+ * this endpoint supports patients who could not book first.
+ */
+async function requirePatientCreationAccess(req, res, next) {
+
+    if (!req.user || !req.user.id) {
+        return res.status(401).json({
+            message:
+                "Authentication required."
+        });
+    }
+
+    const role =
+        String(req.user.role || "")
+            .trim()
+            .toLowerCase();
+
+    const accountType =
+        String(req.user.account_type || "")
+            .trim()
+            .toLowerCase();
+
+    if (accountType === "patient") {
+        return res.status(403).json({
+            message:
+                "Patient account cannot create patient records."
+        });
+    }
+
+    /*
+     * Doctors are allowed to create a new patient
+     * without an existing appointment.
+     */
+    if (role === "doctor") {
+
+        let verificationComplete = false;
+
+        await requireDoctorAccount(
+            req,
+            res,
+            () => {
+                verificationComplete = true;
+            }
+        );
+
+        if (!verificationComplete) {
+            return;
+        }
+
+        return next();
+    }
+
+    /*
+     * Other authorized clinical staff.
+     */
+    if (
+        role !== "admin" &&
+        role !== "staff" &&
+        role !== "nurse"
+    ) {
+        return res.status(403).json({
+            message:
+                "Only authorized clinical staff can create patient records."
+        });
+    }
+
+    await requireStaffAccount(
+        req,
+        res,
+        next
+    );
+}
 app.post(
     "/api/patients",
     authenticateToken,
+    requirePatientCreationAccess,
     async (req, res) => {
 
         try {
@@ -7802,6 +9129,7 @@ app.post(
 app.put(
     "/api/patients/:id",
     authenticateToken,
+    requirePatientProfileWriteAccess,
     async (req, res) => {
 
         try {
@@ -7909,9 +9237,76 @@ app.put(
 // STAFF ONLY
 // ==========================================
 
+
+
+async function requirePatientListAccess(req, res, next) {
+
+    if (!req.user || !req.user.id) {
+        return res.status(401).json({
+            message: "Authentication required."
+        });
+    }
+
+    const role = String(req.user.role || "").trim().toLowerCase();
+    const accountType = String(req.user.account_type || "").trim().toLowerCase();
+
+    if (accountType === "patient") {
+        return res.status(403).json({
+            message: "Patient list access is restricted."
+        });
+    }
+
+    if (role === "doctor") {
+
+        let verificationComplete = false;
+
+        await requireDoctorAccount(
+            req,
+            res,
+            () => {
+                verificationComplete = true;
+            }
+        );
+
+        if (!verificationComplete) {
+            return;
+        }
+
+        return next();
+    }
+
+    if (role !== "admin" && role !== "staff" && role !== "nurse") {
+        return res.status(403).json({
+            message: "Only authorized clinical staff can access the patient list."
+        });
+    }
+
+    await requireStaffAccount(req, res, next);
+}
+
+async function requirePatientDeletionStaff(req, res, next) {
+
+    if (!req.user || !req.user.id) {
+        return res.status(401).json({
+            message: "Authentication required."
+        });
+    }
+
+    const role = String(req.user.role || "").trim().toLowerCase();
+
+    if (role !== "admin" && role !== "staff" && role !== "nurse") {
+        return res.status(403).json({
+            message: "Only authorized staff can delete patients."
+        });
+    }
+
+    await requireStaffAccount(req, res, next);
+}
+
 app.delete(
     "/api/patients/:id",
     authenticateToken,
+    requirePatientDeletionStaff,
     async (req, res) => {
 
         let client;
@@ -8130,6 +9525,7 @@ WHERE patient_id = $1
 app.get(
     "/api/patients/:id/prescriptions",
     authenticateToken,
+    requireRecordAccess({ patientParam: "id", mode: "read" }),
     async (req, res) => {
 
         const patientId =
@@ -8263,6 +9659,10 @@ app.get(
 app.get(
     "/api/patients/:id/timeline",
     authenticateToken,
+    requireRecordAccess({
+        patientParam: "id",
+        mode: "read"
+    }),
     async (req, res) => {
         try {
             const patientId = Number(req.params.id);
@@ -8394,6 +9794,8 @@ app.get(
 app.get(
     "/api/prescriptions/:id",
     authenticateToken,
+    requireStaffAccount,
+    requirePrescriptionPatientAccess,
     async (req, res) => {
 
         const prescriptionId =
@@ -8498,6 +9900,7 @@ app.get(
 app.post(
     "/api/patients/:id/prescriptions",
     authenticateToken,
+    requireRecordAccess({ patientParam: "id", mode: "write" }),
     async (req, res) => {
 
         const patientId =
@@ -8696,6 +10099,8 @@ app.post(
 app.put(
     "/api/prescriptions/:id",
     authenticateToken,
+    requireStaffAccount,
+    requirePrescriptionPatientAccess,
     async (req, res) => {
 
         const prescriptionId =
@@ -8889,6 +10294,8 @@ app.put(
 app.delete(
     "/api/prescriptions/:id",
     authenticateToken,
+    requireStaffAccount,
+    requirePrescriptionPatientAccess,
     async (req, res) => {
 
         const prescriptionId =
@@ -9080,6 +10487,7 @@ app.post(
 app.get(
     "/api/contact",
     authenticateToken,
+    requireContactMessageAccess,
     async (req, res) => {
 
         try {
@@ -9126,6 +10534,7 @@ app.get(
 app.get(
     "/api/contact/:id",
     authenticateToken,
+    requireContactMessageAccess,
     async (req, res) => {
 
         const contactId =
@@ -9193,6 +10602,7 @@ app.get(
 app.patch(
     "/api/contact/:id/status",
     authenticateToken,
+    requireContactMessageAccess,
     async (req, res) => {
 
         const contactId =
@@ -9284,6 +10694,7 @@ app.patch(
 app.delete(
     "/api/contact/:id",
     authenticateToken,
+    requireContactMessageAccess,
     async (req, res) => {
 
         const contactId =
@@ -9352,10 +10763,302 @@ app.delete(
 // EMR - VITAL SIGNS
 // ============================================================
 
+/* ============================================================
+   FRANTETT-VITAL-SIGNS-AUTHORIZATION-V1
+   Dedicated authorization for vital-sign records.
+   ============================================================ */
+
+async function requireVitalSignsPatientAccess(req, res, next) {
+
+    try {
+
+        let patientId = null;
+
+        if (req.params.patientId !== undefined) {
+
+            patientId = Number(req.params.patientId);
+
+            if (!Number.isInteger(patientId) || patientId <= 0) {
+                return res.status(400).json({
+                    message: "Invalid patient ID."
+                });
+            }
+
+        } else if (req.params.id !== undefined) {
+
+            const vitalId = Number(req.params.id);
+
+            if (!Number.isInteger(vitalId) || vitalId <= 0) {
+                return res.status(400).json({
+                    message: "Invalid vital signs ID."
+                });
+            }
+
+            const vitalResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM vital_signs
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [vitalId]
+            );
+
+            if (vitalResult.rows.length === 0) {
+                return res.status(404).json({
+                    message: "Vital signs record not found."
+                });
+            }
+
+            patientId = Number(vitalResult.rows[0].patient_id);
+
+        } else {
+
+            return res.status(400).json({
+                message: "Patient or vital signs ID is required."
+            });
+        }
+
+        if (
+            req.user &&
+            req.user.account_type === "patient"
+        ) {
+
+            if (Number(req.user.id) !== patientId) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to access this patient's vital signs."
+                });
+            }
+
+            req.authorizedPatientId = patientId;
+            return next();
+        }
+
+        const userRole =
+            String(req.user?.role || "")
+                .trim()
+                .toLowerCase();
+
+        if (userRole === "doctor") {
+
+            if (
+                !req.doctorAccount ||
+                !req.doctorAccount.doctor_id
+            ) {
+
+                let verificationComplete = false;
+
+                await requireDoctorAccount(
+                    req,
+                    res,
+                    () => {
+                        verificationComplete = true;
+                    }
+                );
+
+                if (!verificationComplete) {
+                    return;
+                }
+            }
+
+            const accessResult = await pool.query(
+                `
+                SELECT 1
+                FROM appointments
+                WHERE patient_id = $1
+                  AND doctor_id = $2
+                LIMIT 1
+                `,
+                [
+                    patientId,
+                    req.doctorAccount.doctor_id
+                ]
+            );
+
+            if (accessResult.rows.length === 0) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to access this patient's vital signs."
+                });
+            }
+
+            req.authorizedPatientId = patientId;
+            return next();
+        }
+
+        await requireStaffAccount(
+            req,
+            res,
+            () => {}
+        );
+
+        if (!req.staffAccount) {
+            return;
+        }
+
+        req.authorizedPatientId = patientId;
+        return next();
+
+    } catch (error) {
+
+        console.error(
+            "Vital signs patient authorization error:",
+            error
+        );
+
+        return res.status(500).json({
+            message:
+                "Unable to verify vital signs access."
+        });
+    }
+}
+
+async function requireVitalSignsClinicalAccess(req, res, next) {
+
+    try {
+
+        if (
+            req.user &&
+            req.user.account_type === "patient"
+        ) {
+            return res.status(403).json({
+                message:
+                    "Clinical staff access required."
+            });
+        }
+
+        const userRole =
+            String(req.user?.role || "")
+                .trim()
+                .toLowerCase();
+
+        if (userRole === "doctor") {
+
+            if (
+                !req.doctorAccount ||
+                !req.doctorAccount.doctor_id
+            ) {
+
+                let verificationComplete = false;
+
+                await requireDoctorAccount(
+                    req,
+                    res,
+                    () => {
+                        verificationComplete = true;
+                    }
+                );
+
+                if (!verificationComplete) {
+                    return;
+                }
+            }
+
+            let patientId = null;
+
+            if (req.params.patientId !== undefined) {
+
+                patientId = Number(req.params.patientId);
+
+                if (!Number.isInteger(patientId) || patientId <= 0) {
+                    return res.status(400).json({
+                        message: "Invalid patient ID."
+                    });
+                }
+
+            } else if (req.params.id !== undefined) {
+
+                const vitalId = Number(req.params.id);
+
+                if (!Number.isInteger(vitalId) || vitalId <= 0) {
+                    return res.status(400).json({
+                        message: "Invalid vital signs ID."
+                    });
+                }
+
+                const vitalResult = await pool.query(
+                    `
+                    SELECT patient_id
+                    FROM vital_signs
+                    WHERE id = $1
+                    LIMIT 1
+                    `,
+                    [vitalId]
+                );
+
+                if (vitalResult.rows.length === 0) {
+                    return res.status(404).json({
+                        message: "Vital signs record not found."
+                    });
+                }
+
+                patientId = Number(vitalResult.rows[0].patient_id);
+            }
+
+            if (!patientId) {
+                return res.status(400).json({
+                    message:
+                        "Patient or vital signs ID is required."
+                });
+            }
+
+            const accessResult = await pool.query(
+                `
+                SELECT 1
+                FROM appointments
+                WHERE patient_id = $1
+                  AND doctor_id = $2
+                LIMIT 1
+                `,
+                [
+                    patientId,
+                    req.doctorAccount.doctor_id
+                ]
+            );
+
+            if (accessResult.rows.length === 0) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to modify this patient's vital signs."
+                });
+            }
+
+            req.authorizedPatientId = patientId;
+            return next();
+        }
+
+        await requireStaffAccount(
+            req,
+            res,
+            () => {}
+        );
+
+        if (!req.staffAccount) {
+            return;
+        }
+
+        return next();
+
+    } catch (error) {
+
+        console.error(
+            "Vital signs clinical authorization error:",
+            error
+        );
+
+        return res.status(500).json({
+            message:
+                "Unable to verify vital signs clinical access."
+        });
+    }
+}
+
 // Get vital signs for a patient
 app.get(
     "/api/patients/:patientId/vitals",
     authenticateToken,
+    requireVitalSignsPatientAccess,
     async (req, res) => {
     try {
         const patientId = Number(req.params.patientId);
@@ -9404,6 +11107,7 @@ app.get(
 app.post(
     "/api/patients/:patientId/vitals",
     authenticateToken,
+    requireVitalSignsClinicalAccess,
     async (req, res) => {
     try {
         const patientId = Number(req.params.patientId);
@@ -9482,6 +11186,7 @@ app.post(
 app.get(
     "/api/vitals/:id",
     authenticateToken,
+    requireVitalSignsPatientAccess,
     async (req, res) => {
 
         try {
@@ -9553,6 +11258,7 @@ app.get(
 app.put(
     "/api/vitals/:id",
     authenticateToken,
+    requireVitalSignsClinicalAccess,
     async (req, res) => {
 
         try {
@@ -9642,6 +11348,7 @@ app.put(
 app.delete(
     "/api/vitals/:id",
     authenticateToken,
+    requireVitalSignsClinicalAccess,
     async (req, res) => {
     try {
         const id = Number(req.params.id);
@@ -9685,9 +11392,787 @@ app.delete(
 // CREATE LABORATORY REQUEST
 // =====================================================
 
+/* ============================================================
+   FRANTETT-LAB-REQUEST-AUTHORIZATION-V1
+   Dedicated authorization for laboratory request records.
+   ============================================================ */
+
+/* ============================================================
+   CENTRAL RECORD AUTHORIZATION LAYER
+
+   Central access model:
+     Patient -> own records for read operations
+     Patient -> denied for clinical write/delete operations
+     Doctor -> only patients linked through appointments
+     Active staff -> permitted
+   ============================================================ */
+
+/* ============================================================
+   RESOURCE-AWARE CENTRAL RECORD AUTHORIZATION LAYER
+
+   Patient:
+     - Read own records only
+     - Clinical write/delete denied
+
+   Doctor:
+     - Access only records belonging to patients linked
+       through an existing appointment relationship
+
+   Other staff:
+     - Must have an active staff account
+
+   Resource IDs are resolved to patient_id using an explicit
+   allowlist. req.params.id is NEVER assumed to be a patient ID.
+   ============================================================ */
+
+async function requirePatientProfileWriteAccess(req, res, next) {
+
+    if (!req.user || !req.user.id) {
+
+        return res.status(401).json({
+            message: "Authentication required."
+        });
+
+    }
+
+    try {
+
+        if (
+            String(req.user.account_type || "")
+                .trim()
+                .toLowerCase() === "patient"
+        ) {
+
+            return res.status(403).json({
+                message:
+                    "You are not authorized to update this patient's profile."
+            });
+
+        }
+
+        const userRole =
+            String(req.user.role || "")
+                .trim()
+                .toLowerCase();
+
+        if (userRole === "doctor") {
+
+            if (
+                !req.doctorAccount ||
+                !req.doctorAccount.doctor_id
+            ) {
+
+                let verificationComplete = false;
+
+                await requireDoctorAccount(
+                    req,
+                    res,
+                    () => {
+                        verificationComplete = true;
+                    }
+                );
+
+                if (!verificationComplete) {
+                    return;
+                }
+            }
+
+            const patientId =
+                Number(req.params.id);
+
+            if (
+                !Number.isInteger(patientId) ||
+                patientId <= 0
+            ) {
+
+                return res.status(400).json({
+                    message:
+                        "Invalid patient ID."
+                });
+
+            }
+
+            const accessResult =
+                await pool.query(
+                    `
+                    SELECT 1
+                    FROM appointments
+                    WHERE patient_id = $1
+                      AND doctor_id = $2
+                    LIMIT 1
+                    `,
+                    [
+                        patientId,
+                        req.doctorAccount.doctor_id
+                    ]
+                );
+
+            if (accessResult.rows.length === 0) {
+
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to update this patient's profile."
+                });
+
+            }
+
+            req.authorizedPatientId =
+                patientId;
+
+            return next();
+
+        }
+
+        if (
+            ![
+                "admin",
+                "staff",
+                "nurse"
+            ].includes(userRole)
+        ) {
+
+            return res.status(403).json({
+                message:
+                    "Staff access required."
+            });
+
+        }
+
+        const staffResult =
+            await pool.query(
+                `
+                SELECT
+                    id,
+                    email,
+                    role,
+                    full_name,
+                    phone,
+                    status
+                FROM users
+                WHERE id = $1
+                  AND LOWER(TRIM(role)) IN (
+                      'admin',
+                      'staff',
+                      'nurse'
+                  )
+                  AND LOWER(TRIM(status)) = 'active'
+                LIMIT 1
+                `,
+                [req.user.id]
+            );
+
+        if (staffResult.rows.length === 0) {
+
+            return res.status(403).json({
+                message:
+                    "Active staff account required."
+            });
+
+        }
+
+        req.staffAccount =
+            staffResult.rows[0];
+
+        return next();
+
+    } catch (error) {
+
+        console.error(
+            "Patient profile write authorization error:",
+            error
+        );
+
+        return res.status(500).json({
+            message:
+                "Unable to verify patient profile access."
+        });
+
+    }
+
+}
+
+function requireRecordAccess(options = {}) {
+
+    return async function centralRecordAuthorization(req, res, next) {
+
+        try {
+
+            const mode =
+                String(options.mode || "read")
+                    .trim()
+                    .toLowerCase();
+
+            const resource =
+                String(options.resource || "")
+                    .trim()
+                    .toLowerCase();
+
+            const resourceMap = {
+
+                lab_report: {
+                    table: "lab_reports",
+                    idColumn: "id",
+                    idParam: "id"
+                },
+
+                lab_result: {
+                    table: "lab_results",
+                    idColumn: "id",
+                    idParam: "id"
+                },
+
+                prescription: {
+                    table: "prescriptions",
+                    idColumn: "id",
+                    idParam: "id"
+                },
+
+                vital_sign: {
+                    table: "vital_signs",
+                    idColumn: "id",
+                    idParam: "id"
+                },
+
+                consultation: {
+                    table: "consultations",
+                    idColumn: "id",
+                    idParam: "id"
+                },
+
+                appointment: {
+                    table: "appointments",
+                    idColumn: "id",
+                    idParam: "id"
+                }
+
+            };
+
+            const config = resourceMap[resource];
+
+            /*
+             * Determine patient ID.
+             *
+             * Patient-scoped routes already contain patientId.
+             * Individual-record routes can provide a resource name,
+             * allowing the middleware to safely resolve patient_id.
+             */
+            let patientId = null;
+
+            if (
+                req.params.patientId !== undefined
+            ) {
+
+                patientId =
+                    Number(req.params.patientId);
+
+                if (
+                    !Number.isInteger(patientId) ||
+                    patientId <= 0
+                ) {
+                    return res.status(400).json({
+                        message:
+                            "Invalid patient ID."
+                    });
+                }
+
+            } else if (
+                req.params.patient_id !== undefined
+            ) {
+
+                patientId =
+                    Number(req.params.patient_id);
+
+                if (
+                    !Number.isInteger(patientId) ||
+                    patientId <= 0
+                ) {
+                    return res.status(400).json({
+                        message:
+                            "Invalid patient ID."
+                    });
+                }
+
+            } else if (
+                options.patientParam &&
+                req.params[options.patientParam] !== undefined
+            ) {
+
+                patientId =
+                    Number(
+                        req.params[options.patientParam]
+                    );
+
+                if (
+                    !Number.isInteger(patientId) ||
+                    patientId <= 0
+                ) {
+                    return res.status(400).json({
+                        message:
+                            "Invalid patient ID."
+                    });
+                }
+
+            } else if (config) {
+
+                const recordId =
+                    Number(
+                        req.params[config.idParam]
+                    );
+
+                if (
+                    !Number.isInteger(recordId) ||
+                    recordId <= 0
+                ) {
+                    return res.status(400).json({
+                        message:
+                            "Invalid record ID."
+                    });
+                }
+
+                const result =
+                    await pool.query(
+                        `
+                        SELECT patient_id
+                        FROM ${config.table}
+                        WHERE ${config.idColumn} = $1
+                        LIMIT 1
+                        `,
+                        [recordId]
+                    );
+
+                if (result.rows.length === 0) {
+
+                    return res.status(404).json({
+                        message:
+                            "Record not found."
+                    });
+                }
+
+                patientId =
+                    Number(
+                        result.rows[0].patient_id
+                    );
+
+                if (
+                    !Number.isInteger(patientId) ||
+                    patientId <= 0
+                ) {
+                    return res.status(403).json({
+                        message:
+                            "Record ownership could not be verified."
+                    });
+                }
+
+            } else if (
+                req.authorizedPatientId !== undefined
+            ) {
+
+                patientId =
+                    Number(
+                        req.authorizedPatientId
+                    );
+
+            }
+
+            /*
+             * A patient ID is mandatory for patient/doctor
+             * ownership authorization.
+             */
+            if (
+                !Number.isInteger(patientId) ||
+                patientId <= 0
+            ) {
+                return res.status(400).json({
+                    message:
+                        "Patient or record ID is required."
+                });
+            }
+
+            /*
+             * PATIENT ACCOUNT
+             */
+            if (
+                req.user &&
+                req.user.account_type === "patient"
+            ) {
+
+                if (
+                    mode === "write" ||
+                    mode === "delete"
+                ) {
+                    return res.status(403).json({
+                        message:
+                            "Clinical staff access required."
+                    });
+                }
+
+                if (
+                    Number(req.user.id) !== patientId
+                ) {
+                    return res.status(403).json({
+                        message:
+                            "You are not authorized to access this patient's records."
+                    });
+                }
+
+                req.authorizedPatientId =
+                    patientId;
+
+                return next();
+            }
+
+            /*
+             * DOCTOR ACCOUNT
+             */
+            const userRole =
+                String(req.user?.role || "")
+                    .trim()
+                    .toLowerCase();
+
+            if (userRole === "doctor") {
+
+                /*
+                 * Verify that this authenticated user is an
+                 * active Doctor account.
+                 */
+                if (
+                    !req.doctorAccount ||
+                    !req.doctorAccount.doctor_id
+                ) {
+
+                    let verificationComplete = false;
+
+                    await requireDoctorAccount(
+                        req,
+                        res,
+                        () => {
+                            verificationComplete = true;
+                        }
+                    );
+
+                    if (!verificationComplete) {
+                        return;
+                    }
+                }
+
+                let accessResult;
+
+            if (resource === "appointment") {
+
+                const appointmentId =
+                    Number(req.params.id);
+
+                if (
+                    !Number.isInteger(appointmentId) ||
+                    appointmentId <= 0
+                ) {
+                    return res.status(400).json({
+                        message:
+                            "Invalid appointment ID."
+                    });
+                }
+
+                accessResult =
+                    await pool.query(
+                        `
+                        SELECT 1
+                        FROM appointments
+                        WHERE id = $1
+                          AND patient_id = $2
+                          AND doctor_id = $3
+                        LIMIT 1
+                        `,
+                        [
+                            appointmentId,
+                            patientId,
+                            req.doctorAccount.doctor_id
+                        ]
+                    );
+
+            } else {
+
+                accessResult =
+                    await pool.query(
+                        `
+                        SELECT 1
+                        FROM appointments
+                        WHERE patient_id = $1
+                          AND doctor_id = $2
+                        LIMIT 1
+                        `,
+                        [
+                            patientId,
+                            req.doctorAccount.doctor_id
+                        ]
+                    );
+            }
+if (accessResult.rows.length === 0) {
+                    return res.status(403).json({
+                        message:
+                            "You are not authorized to access this patient's records."
+                    });
+                }
+
+                req.authorizedPatientId =
+                    patientId;
+
+                return next();
+            }
+
+            /*
+             * OTHER STAFF
+             */
+            const allowedStaffRoles = [
+                "admin",
+                "staff",
+                "nurse"
+            ];
+
+            if (!allowedStaffRoles.includes(userRole)) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to access this patient's records."
+                });
+            }
+
+            let staffVerificationComplete = false;
+
+            await requireStaffAccount(
+                req,
+                res,
+                () => {
+                    staffVerificationComplete = true;
+                }
+            );
+
+            if (!staffVerificationComplete) {
+                return;
+            }
+
+            req.authorizedPatientId =
+                patientId;
+
+            return next();
+
+        } catch (error) {
+
+            console.error(
+                "Central record authorization error:",
+                error
+            );
+
+            if (!res.headersSent) {
+                return res.status(500).json({
+                    message:
+                        "Unable to verify record access."
+                });
+            }
+        }
+    };
+}
+
+async function requireLabRequestPatientAccess(req, res, next) {
+
+    try {
+
+        let patientId = null;
+
+        if (req.params.patientId !== undefined) {
+
+            patientId = Number(req.params.patientId);
+
+            if (!Number.isInteger(patientId) || patientId <= 0) {
+                return res.status(400).json({
+                    message: "Invalid patient ID."
+                });
+            }
+
+        } else if (req.params.id !== undefined) {
+
+            const requestId = Number(req.params.id);
+
+            if (!Number.isInteger(requestId) || requestId <= 0) {
+                return res.status(400).json({
+                    message: "Invalid laboratory request ID."
+                });
+            }
+
+            const requestResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM lab_requests
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [requestId]
+            );
+
+            if (requestResult.rows.length === 0) {
+                return res.status(404).json({
+                    message: "Laboratory request not found."
+                });
+            }
+
+            patientId = Number(requestResult.rows[0].patient_id);
+
+        } else {
+
+            return res.status(400).json({
+                message: "Patient or laboratory request ID is required."
+            });
+        }
+
+        if (
+            req.user &&
+            req.user.account_type === "patient"
+        ) {
+
+            if (Number(req.user.id) !== patientId) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to access this patient's laboratory records."
+                });
+            }
+
+            req.authorizedPatientId = patientId;
+            return next();
+        }
+
+        const userRole =
+            String(req.user?.role || "")
+                .trim()
+                .toLowerCase();
+
+        if (userRole === "doctor") {
+
+            if (
+                !req.doctorAccount ||
+                !req.doctorAccount.doctor_id
+            ) {
+
+                let verificationComplete = false;
+
+                await requireDoctorAccount(
+                    req,
+                    res,
+                    () => {
+                        verificationComplete = true;
+                    }
+                );
+
+                if (!verificationComplete) {
+                    return;
+                }
+            }
+
+            const accessResult = await pool.query(
+                `
+                SELECT 1
+                FROM appointments
+                WHERE patient_id = $1
+                  AND doctor_id = $2
+                LIMIT 1
+                `,
+                [
+                    patientId,
+                    req.doctorAccount.doctor_id
+                ]
+            );
+
+            if (accessResult.rows.length === 0) {
+                return res.status(403).json({
+                    message:
+                        "You are not authorized to access this patient's laboratory records."
+                });
+            }
+
+            req.authorizedPatientId = patientId;
+            return next();
+        }
+
+        const allowedStaffRoles = [
+            "admin",
+            "staff",
+            "nurse"
+        ];
+
+        if (!allowedStaffRoles.includes(userRole)) {
+            return res.status(403).json({
+                message:
+                    "You are not authorized to access this patient's laboratory records."
+            });
+        }
+        await requireStaffAccount(
+            req,
+            res,
+            () => {}
+        );
+
+        if (!req.staffAccount) {
+            return;
+        }
+
+        req.authorizedPatientId = patientId;
+        return next();
+
+    } catch (error) {
+
+        console.error(
+            "Lab request patient authorization error:",
+            error
+        );
+
+        return res.status(500).json({
+            message:
+                "Unable to verify laboratory request access."
+        });
+    }
+}
+
+
+async function requireLabRequestClinicalAccess(req, res, next) {
+
+    try {
+
+        if (
+            req.user &&
+            req.user.account_type === "patient"
+        ) {
+            return res.status(403).json({
+                message:
+                    "Clinical staff access required."
+            });
+        }
+
+        return requireLabRequestPatientAccess(
+            req,
+            res,
+            next
+        );
+
+    } catch (error) {
+
+        console.error(
+            "Lab request clinical authorization error:",
+            error
+        );
+
+        return res.status(500).json({
+            message:
+                "Unable to verify laboratory request access."
+        });
+    }
+}
+
+
+/* ============================================================
+   END FRANTETT-LAB-REQUEST-AUTHORIZATION-V1
+   ============================================================ */
+
 app.post(
     "/api/patients/:patientId/lab-requests",
     authenticateToken,
+    requireLabRequestClinicalAccess,
     async (req, res) => {
 
         try {
@@ -9738,6 +12223,35 @@ app.post(
                 return res.status(400).json({
                     message: "Invalid consultation ID."
                 });
+            }
+
+            if (consultationId !== null) {
+
+                const consultationResult = await pool.query(
+                    `
+                    SELECT patient_id
+                    FROM consultations
+                    WHERE id = $1
+                    LIMIT 1
+                    `,
+                    [consultationId]
+                );
+
+                if (consultationResult.rows.length === 0) {
+                    return res.status(404).json({
+                        message: "Consultation not found."
+                    });
+                }
+
+                if (
+                    Number(consultationResult.rows[0].patient_id) !==
+                    patientId
+                ) {
+                    return res.status(400).json({
+                        message:
+                            "Consultation does not belong to this patient."
+                    });
+                }
             }
 
             const result =
@@ -9811,6 +12325,7 @@ app.post(
 app.get(
     "/api/patients/:patientId/lab-requests",
     authenticateToken,
+    requireLabRequestPatientAccess,
     async (req, res) => {
 
         try {
@@ -9887,6 +12402,7 @@ ORDER BY id DESC
 app.get(
     "/api/lab-requests/:id",
     authenticateToken,
+    requireLabRequestPatientAccess,
     async (req, res) => {
 
         try {
@@ -9954,6 +12470,7 @@ app.get(
 app.put(
     "/api/lab-requests/:id",
     authenticateToken,
+    requireLabRequestClinicalAccess,
     async (req, res) => {
 
         try {
@@ -9987,6 +12504,71 @@ app.put(
                 });
             }
 
+            const consultationId =
+                consultation_id
+                    ? Number(consultation_id)
+                    : null;
+
+            if (
+                consultationId !== null &&
+                (
+                    !Number.isInteger(consultationId) ||
+                    consultationId <= 0
+                )
+            ) {
+                return res.status(400).json({
+                    message: "Invalid consultation ID."
+                });
+            }
+
+            const requestPatientResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM lab_requests
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [id]
+            );
+
+            if (requestPatientResult.rows.length === 0) {
+                return res.status(404).json({
+                    message: "Laboratory request not found."
+                });
+            }
+
+            const requestPatientId =
+                Number(requestPatientResult.rows[0].patient_id);
+
+            if (consultationId !== null) {
+
+                const consultationResult = await pool.query(
+                    `
+                    SELECT patient_id
+                    FROM consultations
+                    WHERE id = $1
+                    LIMIT 1
+                    `,
+                    [consultationId]
+                );
+
+                if (consultationResult.rows.length === 0) {
+                    return res.status(404).json({
+                        message: "Consultation not found."
+                    });
+                }
+
+                if (
+                    Number(consultationResult.rows[0].patient_id) !==
+                    requestPatientId
+                ) {
+                    return res.status(400).json({
+                        message:
+                            "Consultation does not belong to this patient."
+                    });
+                }
+            }
+
             const result =
                 await pool.query(
                     `
@@ -10003,7 +12585,7 @@ app.put(
                     RETURNING *
                     `,
                     [
-                        consultation_id || null,
+                        consultationId,
                         String(
                             requested_tests
                         ).trim(),
@@ -10052,6 +12634,7 @@ app.put(
 app.delete(
     "/api/lab-requests/:id",
     authenticateToken,
+    requireLabRequestClinicalAccess,
     async (req, res) => {
 
         try {
@@ -10326,6 +12909,10 @@ app.post("/api/patients/:patientId/lab-reports", authenticateToken, requireDocto
 app.get(
     "/api/lab-reports/:id",
     authenticateToken,
+    requireRecordAccess({
+        resource: "lab_report",
+        mode: "read"
+    }),
     async (req, res) => {
 
         try {
@@ -10416,6 +13003,10 @@ app.get(
 app.put(
     "/api/lab-reports/:id",
     authenticateToken,
+    requireRecordAccess({
+        resource: "lab_report",
+        mode: "write"
+    }),
     async (req, res) => {
 
         const client =
@@ -10604,6 +13195,10 @@ app.put(
 app.delete(
     "/api/lab-reports/:id",
     authenticateToken,
+    requireRecordAccess({
+        resource: "lab_report",
+        mode: "delete"
+    }),
     async (req, res) => {
 
         try {
@@ -10795,6 +13390,61 @@ app.post("/api/patients/:patientId/labs", authenticateToken, requireDoctorPatien
             });
         }
 
+        let consultationId = null;
+
+        if (
+            consultation_id !== undefined &&
+            consultation_id !== null &&
+            consultation_id !== ""
+        ) {
+            consultationId = Number(consultation_id);
+
+            if (
+                !Number.isInteger(consultationId) ||
+                consultationId <= 0
+            ) {
+                return res.status(400).json({
+                    message: "Invalid consultation ID."
+                });
+            }
+
+            const consultationResult = await pool.query(
+                `
+                SELECT patient_id
+                FROM consultations
+                WHERE id = $1
+                LIMIT 1
+                `,
+                [consultationId]
+            );
+
+            if (consultationResult.rows.length === 0) {
+                return res.status(404).json({
+                    message: "Consultation not found."
+                });
+            }
+
+            const consultationPatientId =
+                Number(consultationResult.rows[0].patient_id);
+
+            if (
+                !Number.isInteger(consultationPatientId) ||
+                consultationPatientId <= 0
+            ) {
+                return res.status(403).json({
+                    message:
+                        "Consultation ownership could not be verified."
+                });
+            }
+
+            if (consultationPatientId !== patientId) {
+                return res.status(400).json({
+                    message:
+                        "Consultation does not belong to this patient."
+                });
+            }
+        }
+
         const result = await pool.query(
             `
             INSERT INTO lab_results (
@@ -10817,7 +13467,7 @@ app.post("/api/patients/:patientId/labs", authenticateToken, requireDoctorPatien
             `,
             [
                 patientId,
-                consultation_id || null,
+                consultationId,
                 String(test_name).trim(),
                 result_value || null,
                 unit || null,
@@ -10841,7 +13491,11 @@ app.post("/api/patients/:patientId/labs", authenticateToken, requireDoctorPatien
 
 
 // Update laboratory result
-app.put("/api/labs/:id", authenticateToken, async (req, res) => {
+app.put("/api/labs/:id", authenticateToken,
+        requireRecordAccess({
+            resource: "lab_result",
+            mode: "write"
+        }), async (req, res) => {
     try {
         const id = Number(req.params.id);
 
@@ -10981,7 +13635,11 @@ app.put("/api/labs/:id", authenticateToken, async (req, res) => {
 
 
 // Delete laboratory result
-app.delete("/api/labs/:id", authenticateToken, async (req, res) => {
+app.delete("/api/labs/:id", authenticateToken,
+        requireRecordAccess({
+            resource: "lab_result",
+            mode: "delete"
+        }), async (req, res) => {
     try {
         const id = Number(req.params.id);
 
@@ -11131,6 +13789,13 @@ app.post(
             }
 
             const appointment = result.rows[0];
+            // Only confirmed appointments may start a video consultation.
+            if (appointment.status !== "Confirmed") {
+                return res.status(400).json({
+                    message:
+                        "Video consultation is only available for confirmed appointments."
+                });
+            }
             // ------------------------------------------
             // VERIFY APPOINTMENT PARTICIPANT ACCESS
             // ------------------------------------------
@@ -11206,6 +13871,25 @@ app.post(
                 return res.status(403).json({
                     message:
                         "You are not authorized to join this appointment."
+                });
+            }
+
+            const videoPaymentCheck = await pool.query(
+                `
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM payments
+                    WHERE appointment_id = $1
+                      AND status = 'Paid'
+                ) AS has_paid_payment
+                `,
+                [appointment_id]
+            );
+
+            if (!videoPaymentCheck.rows[0]?.has_paid_payment) {
+                return res.status(402).json({
+                    message:
+                        "Please complete payment before starting your video consultation."
                 });
             }
 
@@ -11315,64 +13999,12 @@ app.post(
 
 app.post(
     "/api/payments",
-    authenticateToken,
-    async (req, res) => {
-        try {
-            const {
-                patient_id,
-                appointment_id,
-                consultation_id,
-                amount,
-                currency = "CAD",
-                payment_method,
-                payment_provider,
-                description
-            } = req.body;
-
-            if (!patient_id || amount === undefined || !payment_method) {
-                return res.status(400).json({
-                    error: "patient_id, amount and payment_method are required."
-                });
-            }
-
-            const result = await pool.query(
-                `
-                INSERT INTO payments (
-                    patient_id,
-                    appointment_id,
-                    consultation_id,
-                    amount,
-                    currency,
-                    payment_method,
-                    payment_provider,
-                    description
-                )
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-                RETURNING *
-                `,
-                [
-                    patient_id,
-                    appointment_id || null,
-                    consultation_id || null,
-                    amount,
-                    currency,
-                    payment_method,
-                    payment_provider || null,
-                    description || null
-                ]
-            );
-
-            res.status(201).json(result.rows[0]);
-
-        } catch (error) {
-            console.error("Create payment error:", error);
-            res.status(500).json({
-                error: "Failed to create payment."
-            });
-        }
+    (req, res) => {
+        return res.status(410).json({
+            error: "Generic payment creation is disabled. Use the appropriate payment provider workflow."
+        });
     }
 );
-
 
 /* GET ALL PAYMENTS ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ADMIN STAFF WORKSPACE */
 app.get(
@@ -11399,10 +14031,19 @@ app.get(
                     pay.created_at,
                     pay.updated_at,
                     p.first_name AS patient_first_name,
-                    p.last_name AS patient_last_name
+                    p.last_name AS patient_last_name,
+                    a.status AS appointment_status,
+                    CASE
+                        WHEN LOWER(COALESCE(pay.status, '')) = 'paid'
+                         AND LOWER(COALESCE(a.status, '')) = 'cancelled'
+                        THEN TRUE
+                        ELSE FALSE
+                    END AS review_required
                 FROM payments pay
                 LEFT JOIN patients p
                     ON pay.patient_id = p.id
+                LEFT JOIN appointments a
+                    ON pay.appointment_id = a.id
                 ORDER BY pay.created_at DESC
             `);
 
@@ -11420,6 +14061,7 @@ app.get(
 app.get(
     "/api/payments/patient/:patientId",
     authenticateToken,
+    requirePaymentPatientAccess,
     async (req, res) => {
         try {
             const result = await pool.query(
@@ -11448,6 +14090,7 @@ app.get(
 app.get(
     "/api/payments/appointment/:appointmentId",
     authenticateToken,
+    requirePaymentPatientAccess,
     async (req, res) => {
         try {
             const result = await pool.query(
@@ -11476,6 +14119,7 @@ app.get(
 app.get(
     "/api/payments/consultation/:consultationId",
     authenticateToken,
+    requirePaymentPatientAccess,
     async (req, res) => {
         try {
             const result = await pool.query(
@@ -11506,6 +14150,7 @@ app.get(
 app.post(
     "/api/payments/mtn/create-request",
     authenticateToken,
+    requirePaymentPatientAccess,
     async (req, res) => {
         try {
             const {
@@ -11513,67 +14158,110 @@ app.post(
                 appointment_id,
                 consultation_id,
                 amount,
-                currency = "EUR",
+                currency = "GHS",
                 payer_msisdn,
                 description
             } = req.body;
+            const submittedAmount =
+                typeof amount === "number"
+                    ? amount
+                    : typeof amount === "string" && amount.trim() !== ""
+                        ? Number(amount)
+                        : NaN;
 
             if (
-                !patient_id ||
-                amount === undefined ||
-                !payer_msisdn
+                !Number.isFinite(submittedAmount) ||
+                submittedAmount <= 0 ||
+                !Number.isSafeInteger(Math.round(submittedAmount * 100)) ||
+                Math.abs(
+                    submittedAmount -
+                    Math.round(submittedAmount * 100) / 100
+                ) > 1e-8
             ) {
                 return res.status(400).json({
-                    error:
-                        "patient_id, amount and payer_msisdn are required."
+                    error: "Enter a valid positive payment amount with no more than two decimal places."
                 });
             }
 
-            const numericAmount = Number(amount);
+            const numericAmount =
+                Math.round(submittedAmount * 100) / 100;
 
-            if (
-                !Number.isFinite(numericAmount) ||
-                numericAmount <= 0
-            ) {
+            if (!patient_id || !payer_msisdn) { return res.status(400).json({ error: "patient_id and payer_msisdn are required." }); }
+
+            const paymentReferencesValid =
+                await requirePaymentReferenceIntegrity(
+                    req,
+                    res,
+                    patient_id,
+                    appointment_id,
+                    consultation_id
+                );
+
+            if (!paymentReferencesValid) {
+                return;
+            }
+
+            const patientCountryResult = await pool.query(
+                "SELECT country_of_residence FROM patients WHERE id = $1",
+                [patient_id]
+            );
+
+            if (patientCountryResult.rows.length === 0) {
+                return res.status(404).json({ error: "Patient not found." });
+            }
+
+            const savedCountry = String(
+                patientCountryResult.rows[0].country_of_residence || ""
+            ).trim();
+
+            if (!savedCountry) {
                 return res.status(400).json({
-                    error: "Amount must be greater than zero."
+                    error: "Country of residence is missing. Please update your patient profile before payment."
                 });
             }
+
+            const canonicalCountry =
+                normalizeCountryOfResidence(savedCountry);
+
+            if (!canonicalCountry) {
+                return res.status(400).json({
+                    error: "The saved country of residence is not recognized. Please correct your patient profile before payment."
+                });
+            }
+
+            if (canonicalCountry !== "Ghana") {
+                return res.status(400).json({
+                    error: "MTN MoMo payments are available only to patients residing in Ghana. Use Stripe in CAD instead."
+                });
+            }
+
+            const paymentCurrency = "GHS";
 
             /*
              * Create our internal payment record first.
              * It remains Pending until MTN confirms SUCCESSFUL.
              */
-            const paymentResult = await pool.query(
-                `
-                INSERT INTO payments (
-                    patient_id,
-                    appointment_id,
-                    consultation_id,
-                    amount,
-                    currency,
-                    payment_method,
-                    payment_provider,
-                    status,
-                    description
-                )
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                RETURNING *
-                `,
-                [
-                    patient_id,
-                    appointment_id || null,
-                    consultation_id || null,
-                    numericAmount,
-                    currency,
-                    "mobile_money",
-                    "mtn_momo",
-                    "Pending",
-                    description || "FranTett Healthcare MTN MoMo payment"
-                ]
-            );
+            const paymentCreation = await createPaymentWithoutDuplicate([
+                patient_id,
+                appointment_id || null,
+                consultation_id || null,
+                numericAmount,
+                paymentCurrency,
+                "mobile_money",
+                "mtn_momo",
+                "Pending",
+                description || "FranTett Healthcare MTN MoMo payment"
+            ]);
 
-            const payment = paymentResult.rows[0];
+            if (paymentCreation.duplicate) {
+                return res.status(409).json({
+                    error: "A Pending or Paid payment already exists for this appointment or consultation.",
+                    existing_payment_id: paymentCreation.existingPayment.id,
+                    existing_payment_status: paymentCreation.existingPayment.status
+                });
+            }
+
+            const payment = paymentCreation.payment;
 
             /*
              * MTN requires a UUID v4 X-Reference-Id.
@@ -11586,13 +14274,43 @@ app.post(
             const externalId =
                 `FRANTETT-${payment.id}-${Date.now()}`;
 
+            let mtnRequestAttempted = false;
+
             try {
 
                 const accessToken = await getMtnAccessToken();
 
+                /*
+                 * Save the MTN reference before sending the request.
+                 * This allows the status endpoint to reconcile an
+                 * uncertain provider response.
+                 */
+                const referenceSaved = await pool.query(
+                    `
+                    UPDATE payments
+                    SET
+                        provider_payment_id = $1,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = $2
+                      AND payment_provider = 'mtn_momo'
+                      AND status <> 'Paid'
+                    RETURNING *
+                    `,
+                    [referenceId, payment.id]
+                );
+
+                if (referenceSaved.rowCount !== 1) {
+                    throw new Error(
+                        "Unable to save the MTN payment reference."
+                    );
+                }
+
+                mtnRequestAttempted = true;
+
                 const mtnResponse = await fetch(
                     `${MTN_BASE_URL}/collection/v1_0/requesttopay`,
                     {
+                        signal: AbortSignal.timeout(MTN_REQUEST_TIMEOUT_MS),
                         method: "POST",
 
                         headers: {
@@ -11613,9 +14331,9 @@ app.post(
                         },
 
                         body: JSON.stringify({
-                            amount: String(numericAmount),
+                            amount: numericAmount.toFixed(2),
 
-                            currency: currency,
+                            currency: paymentCurrency,
 
                             externalId: externalId,
 
@@ -11639,34 +14357,22 @@ app.post(
                     const errorText =
                         await mtnResponse.text();
 
-                    /*
-                     * MTN rejected the request.
-                     * Mark our payment as Failed.
-                     */
-                    await pool.query(
-                        `
-                        UPDATE payments
-                        SET
-                            status = 'Failed',
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE id = $1
-                        `,
-                        [payment.id]
-                    );
-
-                    console.error(
-                        "MTN RequestToPay failed:",
-                        mtnResponse.status,
-                        errorText
-                    );
+                    
+                    console.error("MTN RequestToPay failed. HTTP status:", mtnResponse.status);
 
                     return res.status(502).json({
                         error:
-                            "MTN MoMo payment request was rejected.",
+                            "MTN MoMo payment outcome could not be confirmed. Check payment status before retrying.",
                         payment_id:
                             payment.id,
+                        reference_id:
+                            referenceId,
                         mtn_status:
-                            mtnResponse.status
+                            mtnResponse.status,
+                        outcome_uncertain:
+                            true,
+                        status:
+                            "Pending"
                     });
                 }
 
@@ -11674,27 +14380,11 @@ app.post(
                  * MTN accepted the request.
                  * 202 means the transaction is now being processed.
                  */
-                const updatedPayment =
-                    await pool.query(
-                        `
-                        UPDATE payments
-                        SET
-                            provider_payment_id = $1,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE id = $2
-                        RETURNING *
-                        `,
-                        [
-                            referenceId,
-                            payment.id
-                        ]
-                    );
-
                 res.status(202).json({
                     message:
                         "MTN MoMo payment request accepted.",
                     payment:
-                        updatedPayment.rows[0],
+                        referenceSaved.rows[0],
                     reference_id:
                         referenceId,
                     external_id:
@@ -11705,18 +14395,68 @@ app.post(
 
             } catch (mtnError) {
 
-                await pool.query(
-                    `
-                    UPDATE payments
-                    SET
-                        status = 'Failed',
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = $1
-                    `,
-                    [payment.id]
+                console.error(
+                    mtnRequestAttempted
+                        ? "MTN MoMo outcome uncertain; payment remains pending:"
+                        : "MTN MoMo request preparation failed:",
+                    mtnError
                 );
 
-                throw mtnError;
+                if (mtnRequestAttempted) {
+                    return res.status(502).json({
+                        error:
+                            "MTN MoMo payment outcome could not be confirmed. Check payment status before retrying.",
+                        payment_id:
+                            payment.id,
+                        reference_id:
+                            referenceId,
+                        outcome_uncertain:
+                            true,
+                        status:
+                            "Pending"
+                    });
+                }
+
+                try {
+                    await pool.query(
+                        `
+                        UPDATE payments
+                        SET status = 'Failed',
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = $1
+                          AND status = 'Pending'
+                        `
+                        ,
+                        [payment.id]
+                    );
+
+                    return res.status(500).json({
+                        error:
+                            "Unable to prepare the MTN MoMo request. No provider request was sent. You may try again.",
+                        payment_id:
+                            payment.id,
+                        status:
+                            "Failed"
+                    });
+
+                } catch (updateError) {
+                    console.error(
+                        "Unable to mark the unsent MTN payment as Failed:",
+                        updateError
+                    );
+
+                    return res.status(500).json({
+                        error:
+                            "The MTN request was not sent, but the payment record could not be updated. Check its status before retrying.",
+                        payment_id:
+                            payment.id,
+                        status:
+                            "Pending",
+                        outcome_uncertain:
+                            false
+                    });
+                }
+
             }
 
         } catch (error) {
@@ -11742,6 +14482,7 @@ app.post(
 app.get(
     "/api/payments/mtn/status/:id",
     authenticateToken,
+    requirePaymentPatientAccess,
     async (req, res) => {
         try {
 
@@ -11781,6 +14522,7 @@ app.get(
             const mtnResponse = await fetch(
                 `${MTN_BASE_URL}/collection/v1_0/requesttopay/${payment.provider_payment_id}`,
                 {
+                    signal: AbortSignal.timeout(MTN_REQUEST_TIMEOUT_MS),
                     method: "GET",
 
                     headers: {
@@ -11801,11 +14543,7 @@ app.get(
                 const errorText =
                     await mtnResponse.text();
 
-                console.error(
-                    "MTN status request failed:",
-                    mtnResponse.status,
-                    errorText
-                );
+                console.error("MTN status request failed. HTTP status:", mtnResponse.status);
 
                 return res.status(502).json({
                     error:
@@ -11822,14 +14560,31 @@ app.get(
                 String(mtnData.status || "")
                     .toUpperCase();
 
+            if (!["SUCCESSFUL", "FAILED", "PENDING"].includes(mtnStatus)) {
+                console.error(
+                    "MTN returned an unrecognized payment status:",
+                    mtnStatus
+                );
+
+                return res.status(502).json({
+                    error: "MTN returned an unrecognized payment status. The local payment record was not changed.",
+                    mtn_status: mtnStatus,
+                    payment_id: payment.id
+                });
+            }
             let localStatus =
                 payment.status;
 
-            if (mtnStatus === "SUCCESSFUL") {
+            if (payment.status === "Paid") {
+                localStatus = "Paid";
+            } else if (mtnStatus === "SUCCESSFUL") {
                 localStatus = "Paid";
             } else if (mtnStatus === "FAILED") {
                 localStatus = "Failed";
-            } else if (mtnStatus === "PENDING") {
+            } else if (
+                mtnStatus === "PENDING" &&
+                payment.status !== "Failed"
+            ) {
                 localStatus = "Pending";
             }
 
@@ -11838,21 +14593,17 @@ app.get(
         `
         UPDATE payments
         SET
-            status = $1::varchar,
+            status = CASE
+                WHEN status = 'Paid' THEN 'Paid'
+                WHEN status = 'Failed' AND $1::varchar = 'Pending' THEN 'Failed'
+                ELSE $1::varchar
+            END,
             transaction_id =
                 COALESCE($2::varchar, transaction_id),
-            paid_at =
-                CASE
-                    WHEN $1::varchar = 'Paid'
-                    THEN COALESCE(
-                        paid_at,
-                        CURRENT_TIMESTAMP
-                    )
-                    ELSE paid_at
-                END,
+            paid_at = CASE WHEN status = 'Paid' OR $1::varchar = 'Paid' THEN COALESCE(paid_at, CURRENT_TIMESTAMP) ELSE paid_at END,
             updated_at =
                 CURRENT_TIMESTAMP
-        WHERE id = $3::integer
+        WHERE id = $3::integer AND payment_provider = 'mtn_momo'
         RETURNING *
         `,
                     [
@@ -11863,13 +14614,58 @@ app.get(
                     ]
                 );
 
+            if (updatedPayment.rows.length !== 1) {
+                return res.status(409).json({
+                    error: "Payment status could not be updated. Please check again."
+                });
+            }
+            if (updatedPayment.rows[0]?.status === "Paid") {
+                try {
+                    const guestLinkResult = await pool.query(
+                        `
+                        UPDATE appointment_payment_links
+                        SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP),
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE payment_id = $1
+                          AND appointment_id = $2
+                          AND patient_id = $3
+                        RETURNING appointment_id
+                        `,
+                        [payment.id, payment.appointment_id, payment.patient_id]
+                    );
+
+                    if (guestLinkResult.rows.length > 0) {
+                        const recipientResult = await pool.query(
+                            "SELECT email FROM patients WHERE id = $1 LIMIT 1",
+                            [payment.patient_id]
+                        );
+                        const receiptEmail = String(
+                            recipientResult.rows[0]?.email || ""
+                        ).trim().toLowerCase();
+
+                        if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(receiptEmail)) {
+                            await pool.query(
+                                `
+                                INSERT INTO appointment_payment_notifications
+                                    (appointment_id, payment_id, notification_type, recipient_email, status)
+                                VALUES ($1, $2, 'Receipt', $3, 'Pending')
+                                ON CONFLICT (payment_id, notification_type) DO NOTHING
+                                `,
+                                [payment.appointment_id, payment.id, receiptEmail]
+                            );
+                        } else {
+                            console.error("Guest MTN receipt not queued: invalid patient email for payment:", payment.id);
+                        }
+                    }
+                } catch (notificationError) {
+                    console.error("Guest MTN receipt queueing error for payment:", payment.id, notificationError.message);
+                }
+            }
+
             res.json({
                 payment:
                     updatedPayment.rows[0],
-                mtn_status:
-                    mtnStatus,
-                mtn_transaction:
-                    mtnData
+                mtn_status: mtnStatus
             });
 
         } catch (error) {
@@ -11888,71 +14684,1061 @@ app.get(
 );
 
 
-/* UPDATE PAYMENT STATUS */
+/* UPDATE PAYMENT STATUS - DISABLED FOR SECURITY */
 
+/*
+ * Payment status must not be changed using caller-supplied values.
+ * Stripe and MTN MoMo continue to use their existing provider
+ * confirmation workflows. A dedicated offline-payment workflow
+ * can be implemented separately if required.
+ */
 app.patch(
     "/api/payments/:id/status",
+    (req, res) => {
+        return res.status(410).json({
+            error: "Manual payment status updates are disabled. Use the appropriate payment provider workflow."
+        });
+    }
+);
+
+
+/* ==========================================
+   STRIPE - VERIFY PAYMENT STATUS
+   ========================================== */
+app.get(
+    "/api/payments/:id/stripe-status",
     authenticateToken,
+    requirePaymentPatientAccess,
     async (req, res) => {
         try {
-            const {
-                status,
-                transaction_id,
-                provider_payment_id,
-                paid_at
-            } = req.body;
+            const paymentId = Number.parseInt(req.params.id, 10);
+            const sessionId = String(req.query.session_id || "").trim();
 
-            if (!status) {
+            if (!Number.isSafeInteger(paymentId) || paymentId <= 0) {
+                return res.status(400).json({ error: "Invalid payment ID." });
+            }
+
+            if (!sessionId || sessionId.length > 255) {
                 return res.status(400).json({
-                    error: "Payment status is required."
+                    error: "A valid Stripe session ID is required."
                 });
             }
 
             const result = await pool.query(
                 `
-                UPDATE payments
-                SET
-                    status = $1,
-                    transaction_id = COALESCE($2, transaction_id),
-                    provider_payment_id = COALESCE($3, provider_payment_id),
-                    paid_at = COALESCE($4, paid_at),
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = $5
-                RETURNING *
+                SELECT
+                    id, patient_id, appointment_id, consultation_id,
+                    amount, currency, status, provider_payment_id
+                FROM payments
+                WHERE id = $1
+                  AND payment_provider = 'stripe'
+                LIMIT 1
                 `,
-                [
-                    status,
-                    transaction_id || null,
-                    provider_payment_id || null,
-                    paid_at || null,
-                    req.params.id
-                ]
+                [paymentId]
             );
 
             if (result.rows.length === 0) {
                 return res.status(404).json({
-                    error: "Payment not found."
+                    error: "Stripe payment not found."
                 });
             }
 
-            res.json(result.rows[0]);
+            const payment = result.rows[0];
 
+            if (
+                payment.provider_payment_id &&
+                payment.provider_payment_id !== sessionId
+            ) {
+                return res.status(404).json({
+                    error: "Stripe payment session not found."
+                });
+            }
+
+            // Ask Stripe directly for the session's current state.
+            const session =
+                await stripe.checkout.sessions.retrieve(sessionId);
+
+            const metadata = session.metadata || {};
+            const metadataMatches =
+                session.id === sessionId &&
+                session.mode === "payment" &&
+                metadata.payment_id === String(payment.id) &&
+                metadata.patient_id === String(payment.patient_id) &&
+                metadata.appointment_id ===
+                    String(payment.appointment_id ?? "") &&
+                metadata.consultation_id ===
+                    String(payment.consultation_id ?? "");
+
+            const amountNumber = Number(payment.amount);
+            const expectedAmountMinor = Math.round(amountNumber * 100);
+            const storedCurrency =
+                String(payment.currency || "").toUpperCase();
+            const sessionCurrency =
+                String(session.currency || "").toUpperCase();
+
+            if (
+                !metadataMatches ||
+                !Number.isFinite(amountNumber) ||
+                !Number.isSafeInteger(expectedAmountMinor) ||
+                !Number.isSafeInteger(session.amount_total) ||
+                session.amount_total !== expectedAmountMinor ||
+                !storedCurrency ||
+                sessionCurrency !== storedCurrency
+            ) {
+                return res.status(404).json({
+                    error: "Stripe payment session could not be verified."
+                });
+            }
+
+            const isPaid = session.payment_status === "paid";
+            const paymentIntentId =
+                typeof session.payment_intent === "string"
+                    ? session.payment_intent
+                    : session.payment_intent?.id || null;
+
+            // Link only a verified session. Do not downgrade a Paid payment.
+            const updateResult = await pool.query(
+                `
+                UPDATE payments
+                SET
+                    provider_payment_id = $1,
+                    status = CASE
+                        WHEN $2::boolean THEN 'Paid'
+                        ELSE status
+                    END,
+                    transaction_id = CASE
+                        WHEN $2::boolean
+                            THEN COALESCE($3, transaction_id)
+                        ELSE transaction_id
+                    END,
+                    paid_at = CASE
+                        WHEN $2::boolean
+                            THEN COALESCE(paid_at, CURRENT_TIMESTAMP)
+                        ELSE paid_at
+                    END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = $4
+                  AND payment_provider = 'stripe'
+                  AND patient_id = $5
+                  AND appointment_id IS NOT DISTINCT FROM $6
+                  AND consultation_id IS NOT DISTINCT FROM $7
+                  AND amount = $8
+                  AND UPPER(currency) = UPPER($9)
+                  AND (
+                      provider_payment_id IS NULL
+                      OR provider_payment_id = $1
+                  )
+                  AND status IN ('Pending', 'Failed', 'Paid')
+                RETURNING id, status
+                `,
+                [
+                    session.id,
+                    isPaid,
+                    paymentIntentId,
+                    payment.id,
+                    payment.patient_id,
+                    payment.appointment_id,
+                    payment.consultation_id,
+                    payment.amount,
+                    payment.currency
+                ]
+            );
+
+            if (updateResult.rows.length === 0) {
+                return res.status(409).json({
+                    error: "Payment changed during verification. Please check again."
+                });
+            }
+
+            return res.json({
+                payment_id: updateResult.rows[0].id,
+                status: updateResult.rows[0].status
+            });
         } catch (error) {
-            console.error("Update payment status error:", error);
-            res.status(500).json({
-                error: "Failed to update payment status."
+            console.error(
+                "Stripe payment status verification error:",
+                error.message
+            );
+            return res.status(500).json({
+                error: "Unable to verify payment status."
             });
         }
     }
 );
+// ==========================================
+
+// ==========================================
+// GUEST PAYMENT - CREATE MTN MOMO REQUEST
+// ==========================================
+app.post("/api/guest-payments/:token/mtn-create-request", async (req, res) => {
+    try {
+        const token = String(req.params.token || "").trim();
+
+        if (!/^[a-f0-9]{64}$/i.test(token)) {
+            return res.status(400).json({ error: "Invalid payment link." });
+        }
+
+        const rawPhone = String(req.body?.payer_msisdn || "").trim();
+        let normalizedPhone = rawPhone.replace(/[\s().-]/g, "");
+
+        if (normalizedPhone.startsWith("+")) {
+            normalizedPhone = normalizedPhone.slice(1);
+        }
+
+        if (/^0[25]\d{8}$/.test(normalizedPhone)) {
+            normalizedPhone = "233" + normalizedPhone.slice(1);
+        }
+
+        if (!/^233[25]\d{8}$/.test(normalizedPhone)) {
+            return res.status(400).json({
+                error: "Enter a valid Ghana mobile number, such as 0241234567 or +233241234567."
+            });
+        }
+
+        const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+
+        const result = await pool.query(
+            `
+            SELECT
+                l.id AS link_id,
+                l.expires_at,
+                p.id AS payment_id,
+                p.patient_id,
+                p.appointment_id,
+                p.consultation_id,
+                p.amount,
+                p.currency,
+                p.payment_provider,
+                p.status,
+                p.provider_payment_id,
+                pt.country_of_residence
+            FROM appointment_payment_links l
+            INNER JOIN payments p
+                ON p.id = l.payment_id
+               AND p.patient_id = l.patient_id
+               AND p.appointment_id = l.appointment_id
+            INNER JOIN appointments a
+                ON a.id = l.appointment_id
+               AND a.patient_id = l.patient_id
+            INNER JOIN patients pt
+                ON pt.id = l.patient_id
+            WHERE l.token_hash = $1
+              AND l.used_at IS NULL
+              AND l.expires_at > CURRENT_TIMESTAMP
+            LIMIT 1
+            `,
+            [tokenHash]
+        );
+
+        if (result.rows.length !== 1) {
+            return res.status(404).json({
+                error: "This payment link is invalid, expired or already used."
+            });
+        }
+
+        const payment = result.rows[0];
+        const country = normalizeCountryOfResidence(
+            String(payment.country_of_residence || "").trim()
+        );
+
+        if (
+            country !== "Ghana" ||
+            payment.payment_provider !== "mtn_momo" ||
+            String(payment.currency).toUpperCase() !== "GHS" ||
+            Number(payment.amount) !== 100
+        ) {
+            return res.status(400).json({
+                error: "This payment link is not eligible for Ghana MTN MoMo payment."
+            });
+        }
+
+        if (payment.status !== "Pending") {
+            return res.status(409).json({
+                error: "This payment is no longer pending.",
+                payment_id: payment.payment_id,
+                status: payment.status
+            });
+        }
+
+        if (payment.provider_payment_id) {
+            return res.status(409).json({
+                error: "An MTN payment request already exists. Check its status instead of submitting another request.",
+                payment_id: payment.payment_id,
+                status: payment.status,
+                reference_exists: true
+            });
+        }
+
+        const accessToken = await getMtnAccessToken();
+        const referenceId = crypto.randomUUID();
+        const externalId = `FRANTETT-${payment.payment_id}-${Date.now()}`;
+
+        const referenceSaved = await pool.query(
+            `
+            UPDATE payments
+            SET provider_payment_id = $1,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $2
+              AND patient_id = $3
+              AND appointment_id = $4
+              AND payment_provider = 'mtn_momo'
+              AND status = 'Pending'
+              AND provider_payment_id IS NULL
+            RETURNING id
+            `,
+            [
+                referenceId,
+                payment.payment_id,
+                payment.patient_id,
+                payment.appointment_id
+            ]
+        );
+
+        if (referenceSaved.rowCount !== 1) {
+            return res.status(409).json({
+                error: "The payment changed or another request has already been started. Check payment status before retrying."
+            });
+        }
+
+        let mtnRequestAttempted = true;
+
+        try {
+            const mtnResponse = await fetch(
+                `${MTN_BASE_URL}/collection/v1_0/requesttopay`,
+                {
+                    signal: AbortSignal.timeout(MTN_REQUEST_TIMEOUT_MS),
+                    method: "POST",
+                    headers: {
+                        "Authorization": `Bearer ${accessToken}`,
+                        "X-Reference-Id": referenceId,
+                        "X-Target-Environment": MTN_TARGET_ENVIRONMENT,
+                        "Ocp-Apim-Subscription-Key": MTN_SUBSCRIPTION_KEY,
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        amount: Number(payment.amount).toFixed(2),
+                        currency: "GHS",
+                        externalId,
+                        payer: {
+                            partyIdType: "MSISDN",
+                            partyId: normalizedPhone
+                        },
+                        payerMessage: "FranTett Healthcare payment",
+                        payeeNote: "FranTett Healthcare"
+                    })
+                }
+            );
+
+            if (!mtnResponse.ok) {
+                console.error(
+                    "Guest MTN RequestToPay returned HTTP status:",
+                    mtnResponse.status
+                );
+
+                return res.status(502).json({
+                    error: "MTN payment outcome could not be confirmed. Check payment status before retrying.",
+                    payment_id: payment.payment_id,
+                    reference_id: referenceId,
+                    status: "Pending",
+                    outcome_uncertain: true
+                });
+            }
+
+            return res.status(202).json({
+                message: "MTN MoMo payment request accepted.",
+                payment_id: payment.payment_id,
+                reference_id: referenceId,
+                status: "Pending"
+            });
+
+        } catch (mtnError) {
+            console.error(
+                mtnRequestAttempted
+                    ? "Guest MTN outcome uncertain; payment remains pending:"
+                    : "Guest MTN preparation failed:",
+                mtnError.message
+            );
+
+            return res.status(502).json({
+                error: "MTN payment outcome could not be confirmed. Check payment status before retrying.",
+                payment_id: payment.payment_id,
+                reference_id: referenceId,
+                status: "Pending",
+                outcome_uncertain: true
+            });
+        }
+
+    } catch (error) {
+        console.error("Guest MTN create-request error:", error.message);
+
+        return res.status(500).json({
+            error: "Unable to prepare the MTN MoMo payment request."
+        });
+    }
+});
 
 
+// ==========================================
+// GUEST PAYMENT - CHECK MTN MOMO STATUS
+// ==========================================
+app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
+    try {
+        const token = String(req.params.token || "").trim();
+
+        if (!/^[a-f0-9]{64}$/i.test(token)) {
+            return res.status(400).json({ error: "Invalid payment link." });
+        }
+
+        const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+
+        const result = await pool.query(
+            `
+            SELECT
+                l.id AS link_id,
+                l.used_at,
+                l.expires_at,
+                p.id AS payment_id,
+                p.patient_id,
+                p.appointment_id,
+                p.amount,
+                p.currency,
+                p.payment_provider,
+                p.status,
+                p.provider_payment_id
+            FROM appointment_payment_links l
+            INNER JOIN payments p
+                ON p.id = l.payment_id
+               AND p.patient_id = l.patient_id
+               AND p.appointment_id = l.appointment_id
+            INNER JOIN appointments a
+                ON a.id = l.appointment_id
+               AND a.patient_id = l.patient_id
+            INNER JOIN patients pt
+                ON pt.id = l.patient_id
+            WHERE l.token_hash = $1
+            LIMIT 1
+            `,
+            [tokenHash]
+        );
+
+        if (result.rows.length !== 1) {
+            return res.status(404).json({
+                error: "Payment link not found."
+            });
+        }
+
+        const payment = result.rows[0];
+
+        if (
+            payment.payment_provider !== "mtn_momo" ||
+            String(payment.currency).toUpperCase() !== "GHS" ||
+            Number(payment.amount) !== 100
+        ) {
+            return res.status(400).json({
+                error: "This is not a valid MTN MoMo payment."
+            });
+        }
+
+        if (!payment.provider_payment_id) {
+            return res.status(400).json({
+                error: "No MTN payment request has been started yet.",
+                payment_id: payment.payment_id,
+                status: payment.status
+            });
+        }
+
+        const accessToken = await getMtnAccessToken();
+
+        const mtnResponse = await fetch(
+            `${MTN_BASE_URL}/collection/v1_0/requesttopay/${payment.provider_payment_id}`,
+            {
+                signal: AbortSignal.timeout(MTN_REQUEST_TIMEOUT_MS),
+                method: "GET",
+                headers: {
+                    "Authorization": `Bearer ${accessToken}`,
+                    "X-Target-Environment": MTN_TARGET_ENVIRONMENT,
+                    "Ocp-Apim-Subscription-Key": MTN_SUBSCRIPTION_KEY
+                }
+            }
+        );
+
+        if (!mtnResponse.ok) {
+            console.error(
+                "Guest MTN status request returned HTTP status:",
+                mtnResponse.status
+            );
+
+            return res.status(502).json({
+                error: "Unable to retrieve MTN payment status.",
+                payment_id: payment.payment_id
+            });
+        }
+
+        const mtnData = await mtnResponse.json();
+        const mtnStatus = String(mtnData.status || "").toUpperCase();
+
+        if (!["SUCCESSFUL", "FAILED", "PENDING"].includes(mtnStatus)) {
+            console.error("Guest MTN returned an unrecognized status:", mtnStatus);
+
+            return res.status(502).json({
+                error: "MTN returned an unrecognized payment status. The local payment was not changed.",
+                payment_id: payment.payment_id,
+                mtn_status: mtnStatus
+            });
+        }
+
+        let localStatus = payment.status;
+
+        if (payment.status === "Paid") {
+            localStatus = "Paid";
+        } else if (mtnStatus === "SUCCESSFUL") {
+            localStatus = "Paid";
+        } else if (mtnStatus === "FAILED") {
+            localStatus = "Failed";
+        } else if (mtnStatus === "PENDING" && payment.status !== "Failed") {
+            localStatus = "Pending";
+        }
+
+        const updatedPayment = await pool.query(
+            `
+            UPDATE payments
+            SET
+                status = CASE
+                    WHEN status = 'Paid' THEN 'Paid'
+                    WHEN status = 'Failed' AND $1::varchar = 'Pending' THEN 'Failed'
+                    ELSE $1::varchar
+                END,
+                transaction_id = COALESCE($2::varchar, transaction_id),
+                paid_at = CASE
+                    WHEN status = 'Paid' OR $1::varchar = 'Paid'
+                    THEN COALESCE(paid_at, CURRENT_TIMESTAMP)
+                    ELSE paid_at
+                END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $3
+              AND patient_id = $4
+              AND appointment_id = $5
+              AND payment_provider = 'mtn_momo'
+            RETURNING id, status, amount, currency, paid_at
+            `,
+            [
+                localStatus,
+                mtnData.financialTransactionId || null,
+                payment.payment_id,
+                payment.patient_id,
+                payment.appointment_id
+            ]
+        );
+
+        if (updatedPayment.rows.length !== 1) {
+            return res.status(409).json({
+                error: "The payment could not be updated. Please check again."
+            });
+        }
+
+        if (updatedPayment.rows[0].status === "Paid") {
+            try {
+                await pool.query(
+                    `
+                    UPDATE appointment_payment_links
+                    SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = $1
+                      AND payment_id = $2
+                      AND appointment_id = $3
+                      AND patient_id = $4
+                    `,
+                    [
+                        payment.link_id,
+                        payment.payment_id,
+                        payment.appointment_id,
+                        payment.patient_id
+                    ]
+                );
+
+                const recipientResult = await pool.query(
+                    "SELECT email FROM patients WHERE id = $1 LIMIT 1",
+                    [payment.patient_id]
+                );
+
+                const receiptEmail = String(
+                    recipientResult.rows[0]?.email || ""
+                ).trim().toLowerCase();
+
+                if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(receiptEmail)) {
+                    await pool.query(
+                        `
+                        INSERT INTO appointment_payment_notifications
+                            (appointment_id, payment_id, notification_type, recipient_email, status)
+                        VALUES ($1, $2, 'Receipt', $3, 'Pending')
+                        ON CONFLICT (payment_id, notification_type) DO NOTHING
+                        `,
+                        [
+                            payment.appointment_id,
+                            payment.payment_id,
+                            receiptEmail
+                        ]
+                    );
+                } else {
+                    console.error(
+                        "Guest MTN receipt not queued: invalid patient email for payment:",
+                        payment.payment_id
+                    );
+                }
+            } catch (notificationError) {
+                console.error(
+                    "Guest MTN receipt queueing error:",
+                    payment.payment_id,
+                    notificationError.message
+                );
+            }
+        }
+
+        return res.json({
+            payment: updatedPayment.rows[0],
+            mtn_status: mtnStatus
+        });
+
+    } catch (error) {
+        console.error("Guest MTN status error:", error.message);
+
+        return res.status(500).json({
+            error: "Unable to check the MTN MoMo payment status."
+        });
+    }
+});
+// GUEST PAYMENT - CREATE STRIPE CHECKOUT
+// ==========================================
+app.post("/api/guest-payments/:token/stripe-checkout", async (req, res) => {
+    try {
+        const token = String(req.params.token || "").trim();
+
+        if (!/^[a-f0-9]{64}$/i.test(token)) {
+            return res.status(400).json({ error: "Invalid payment link." });
+        }
+
+        const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+
+        const result = await pool.query(
+            `
+            SELECT
+                l.id AS link_id,
+                p.id AS payment_id,
+                p.patient_id,
+                p.appointment_id,
+                p.consultation_id,
+                p.amount,
+                p.currency,
+                p.payment_provider,
+                p.status,
+                p.provider_payment_id,
+                pt.email,
+                pt.country_of_residence
+            FROM appointment_payment_links l
+            JOIN payments p
+              ON p.id = l.payment_id
+             AND p.patient_id = l.patient_id
+             AND p.appointment_id = l.appointment_id
+            JOIN appointments a
+              ON a.id = l.appointment_id
+             AND a.patient_id = l.patient_id
+            JOIN patients pt
+              ON pt.id = l.patient_id
+            WHERE l.token_hash = $1
+              AND l.used_at IS NULL
+              AND l.expires_at > CURRENT_TIMESTAMP
+            LIMIT 1
+            `,
+            [tokenHash]
+        );
+
+        if (result.rows.length !== 1) {
+            return res.status(404).json({
+                error: "This payment link is invalid, expired or already used."
+            });
+        }
+
+        const payment = result.rows[0];
+
+        if (
+            payment.payment_provider !== "stripe" ||
+            payment.status !== "Pending" ||
+            String(payment.currency || "").toUpperCase() !== "CAD" ||
+            Number(payment.amount) !== 100
+        ) {
+            return res.status(409).json({
+                error: "This payment is not eligible for Stripe checkout."
+            });
+        }
+
+        const country = normalizeCountryOfResidence(
+            String(payment.country_of_residence || "")
+        );
+
+        if (!country || country === "Ghana") {
+            return res.status(400).json({
+                error: "This payment link is not eligible for Stripe. Please contact support."
+            });
+        }
+
+        const email = String(payment.email || "").trim().toLowerCase();
+
+        if (!isValidSecurityEmail(email)) {
+            return res.status(400).json({
+                error: "A valid patient email address is required before payment."
+            });
+        }
+
+        const frontendBaseUrl = String(
+            process.env.FRANTETT_FRONTEND_URL || "https://10.0.0.63:3000"
+        ).replace(/\/+$/, "");
+
+        if (payment.provider_payment_id) {
+            const existingSession = await stripe.checkout.sessions.retrieve(
+                payment.provider_payment_id
+            );
+
+            const metadataMatches =
+                existingSession.metadata?.payment_id === String(payment.payment_id) &&
+                existingSession.metadata?.patient_id === String(payment.patient_id) &&
+                existingSession.metadata?.appointment_id === String(payment.appointment_id ?? "") &&
+                existingSession.metadata?.consultation_id === String(payment.consultation_id ?? "");
+
+            if (
+                metadataMatches &&
+                existingSession.mode === "payment" &&
+                existingSession.status === "open" &&
+                existingSession.url
+            ) {
+                return res.json({
+                    payment_id: payment.payment_id,
+                    session_id: existingSession.id,
+                    checkout_url: existingSession.url
+                });
+            }
+
+            return res.status(409).json({
+                error: "An existing Stripe checkout session is no longer available. Please contact support before retrying."
+            });
+        }
+
+        const session = await stripe.checkout.sessions.create(
+            {
+                mode: "payment",
+                customer_email: email,
+                line_items: [
+                    {
+                        price_data: {
+                            currency: "cad",
+                            product_data: {
+                                name: "FranTett Healthcare Payment"
+                            },
+                            unit_amount: 10000
+                        },
+                        quantity: 1
+                    }
+                ],
+                metadata: {
+                    payment_id: String(payment.payment_id),
+                    patient_id: String(payment.patient_id),
+                    appointment_id: String(payment.appointment_id ?? ""),
+                    consultation_id: String(payment.consultation_id ?? "")
+                },
+                success_url:
+                    `${frontendBaseUrl}/guest-payment-success.html?token=${encodeURIComponent(token)}&session_id={CHECKOUT_SESSION_ID}`,
+                cancel_url:
+                    `${frontendBaseUrl}/guest-payment.html?token=${encodeURIComponent(token)}&cancelled=1`
+            },
+            {
+                idempotencyKey: `frantett-guest-stripe-payment-${payment.payment_id}`
+            }
+        );
+
+        const referenceUpdate = await pool.query(
+            `
+            UPDATE payments
+            SET provider_payment_id = $1,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $2
+              AND payment_provider = 'stripe'
+              AND status = 'Pending'
+              AND provider_payment_id IS NULL
+            `,
+            [session.id, payment.payment_id]
+        );
+
+        if (referenceUpdate.rowCount !== 1) {
+            console.error(
+                "Guest Stripe session created but payment reference was not saved:",
+                payment.payment_id
+            );
+
+            return res.status(409).json({
+                error: "Checkout was created but could not be linked to the payment. Please contact support before retrying."
+            });
+        }
+
+        return res.status(201).json({
+            payment_id: payment.payment_id,
+            session_id: session.id,
+            checkout_url: session.url
+        });
+
+    } catch (error) {
+        console.error("Guest Stripe Checkout error:", error.message);
+
+        return res.status(500).json({
+            error: "Unable to create Stripe checkout."
+        });
+    }
+});
+
+// ==========================================
+// GUEST PAYMENT - VERIFY STRIPE STATUS
+// ==========================================
+app.get("/api/guest-payments/:token/stripe-status", async (req, res) => {
+    try {
+        const token = String(req.params.token || "").trim();
+        const sessionId = String(req.query.session_id || "").trim();
+
+        if (!/^[a-f0-9]{64}$/i.test(token)) {
+            return res.status(400).json({ error: "Invalid payment link." });
+        }
+
+        if (!sessionId || sessionId.length > 255) {
+            return res.status(400).json({
+                error: "A valid Stripe session ID is required."
+            });
+        }
+
+        const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+
+        const result = await pool.query(
+            `
+            SELECT
+                l.id AS link_id,
+                p.id AS payment_id,
+                p.patient_id,
+                p.appointment_id,
+                p.consultation_id,
+                p.amount,
+                p.currency,
+                p.status,
+                p.payment_provider,
+                p.provider_payment_id,
+                pt.email
+            FROM appointment_payment_links l
+            JOIN payments p
+              ON p.id = l.payment_id
+             AND p.patient_id = l.patient_id
+             AND p.appointment_id = l.appointment_id
+            JOIN appointments a
+              ON a.id = l.appointment_id
+             AND a.patient_id = l.patient_id
+            JOIN patients pt
+              ON pt.id = l.patient_id
+            WHERE l.token_hash = $1
+              AND (
+                    p.status = 'Paid'
+                    OR (
+                        l.used_at IS NULL
+                        AND l.expires_at > CURRENT_TIMESTAMP
+                    )
+              )
+            LIMIT 1
+            `,
+            [tokenHash]
+        );
+
+        if (result.rows.length !== 1) {
+            return res.status(404).json({
+                error: "This payment link is invalid, expired or unavailable."
+            });
+        }
+
+        const payment = result.rows[0];
+
+        if (
+            payment.payment_provider !== "stripe" ||
+            String(payment.currency || "").toUpperCase() !== "CAD" ||
+            Number(payment.amount) !== 100
+        ) {
+            return res.status(409).json({
+                error: "This payment is not eligible for Stripe verification."
+            });
+        }
+
+        if (
+            payment.provider_payment_id &&
+            payment.provider_payment_id !== sessionId
+        ) {
+            return res.status(404).json({
+                error: "Stripe payment session not found."
+            });
+        }
+
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+        const metadata = session.metadata || {};
+
+        const metadataMatches =
+            session.id === sessionId &&
+            session.mode === "payment" &&
+            metadata.payment_id === String(payment.payment_id) &&
+            metadata.patient_id === String(payment.patient_id) &&
+            metadata.appointment_id === String(payment.appointment_id ?? "") &&
+            metadata.consultation_id === String(payment.consultation_id ?? "");
+
+        const expectedAmountMinor = Math.round(Number(payment.amount) * 100);
+        const sessionCurrency = String(session.currency || "").toUpperCase();
+
+        if (
+            !metadataMatches ||
+            !Number.isSafeInteger(expectedAmountMinor) ||
+            session.amount_total !== expectedAmountMinor ||
+            sessionCurrency !== String(payment.currency).toUpperCase()
+        ) {
+            return res.status(404).json({
+                error: "Stripe payment session could not be verified."
+            });
+        }
+
+        const isPaid = session.payment_status === "paid";
+        const paymentIntentId =
+            typeof session.payment_intent === "string"
+                ? session.payment_intent
+                : session.payment_intent?.id || null;
+
+        const updateResult = await pool.query(
+            `
+            UPDATE payments
+            SET
+                provider_payment_id = $1,
+                status = CASE
+                    WHEN $2::boolean THEN 'Paid'
+                    ELSE status
+                END,
+                transaction_id = CASE
+                    WHEN $2::boolean THEN COALESCE($3, transaction_id)
+                    ELSE transaction_id
+                END,
+                paid_at = CASE
+                    WHEN $2::boolean THEN COALESCE(paid_at, CURRENT_TIMESTAMP)
+                    ELSE paid_at
+                END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $4
+              AND payment_provider = 'stripe'
+              AND patient_id = $5
+              AND appointment_id IS NOT DISTINCT FROM $6
+              AND consultation_id IS NOT DISTINCT FROM $7
+              AND amount = $8
+              AND UPPER(currency) = UPPER($9)
+              AND (
+                    provider_payment_id IS NULL
+                    OR provider_payment_id = $1
+              )
+              AND status IN ('Pending', 'Failed', 'Paid')
+            RETURNING id, status
+            `,
+            [
+                session.id,
+                isPaid,
+                paymentIntentId,
+                payment.payment_id,
+                payment.patient_id,
+                payment.appointment_id,
+                payment.consultation_id,
+                payment.amount,
+                payment.currency
+            ]
+        );
+
+        if (updateResult.rows.length !== 1) {
+            return res.status(409).json({
+                error: "Payment changed during verification. Please check again."
+            });
+        }
+
+        const verifiedPayment = updateResult.rows[0];
+
+        if (verifiedPayment.status === "Paid") {
+            try {
+                const guestLinkResult = await pool.query(
+                    `
+                    UPDATE appointment_payment_links
+                    SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = $1
+                      AND payment_id = $2
+                      AND appointment_id = $3
+                      AND patient_id = $4
+                    RETURNING id
+                    `,
+                    [
+                        payment.link_id,
+                        payment.payment_id,
+                        payment.appointment_id,
+                        payment.patient_id
+                    ]
+                );
+
+                if (guestLinkResult.rows.length > 0) {
+                    const receiptEmail = String(payment.email || "")
+                        .trim()
+                        .toLowerCase();
+
+                    if (isValidSecurityEmail(receiptEmail)) {
+                        await pool.query(
+                            `
+                            INSERT INTO appointment_payment_notifications
+                                (appointment_id, payment_id, notification_type, recipient_email, status)
+                            VALUES ($1, $2, 'Receipt', $3, 'Pending')
+                            ON CONFLICT (payment_id, notification_type) DO NOTHING
+                            `,
+                            [
+                                payment.appointment_id,
+                                payment.payment_id,
+                                receiptEmail
+                            ]
+                        );
+                    } else {
+                        console.error(
+                            "Guest Stripe receipt not queued: invalid patient email for payment:",
+                            payment.payment_id
+                        );
+                    }
+                }
+            } catch (notificationError) {
+                console.error(
+                    "Guest Stripe receipt queueing error:",
+                    payment.payment_id,
+                    notificationError.message
+                );
+            }
+        }
+
+        return res.json({
+            payment_id: verifiedPayment.id,
+            status: verifiedPayment.status
+        });
+
+    } catch (error) {
+        console.error("Guest Stripe status verification error:", error.message);
+
+        return res.status(500).json({
+            error: "Unable to verify guest Stripe payment."
+        });
+    }
+});
 
 /* CREATE STRIPE CHECKOUT SESSION */
 app.post(
     "/api/payments/stripe/create-checkout-session",
     authenticateToken,
+    requirePaymentPatientAccess,
     async (req, res) => {
+        let stripePaymentId = null;
+        let stripeSessionCreated = false;
         try {
             const {
                 patient_id,
@@ -11963,24 +15749,25 @@ app.post(
                 description = "FranTett Healthcare payment"
             } = req.body;
 
-            if (!patient_id || amount === undefined) {
-                return res.status(400).json({
-                    error: "patient_id and amount are required."
-                });
-            }
+            if (!patient_id) { return res.status(400).json({ error: "patient_id is required." }); }
 
-            const numericAmount = Number(amount);
+            const paymentReferencesValid =
+                await requirePaymentReferenceIntegrity(
+                    req,
+                    res,
+                    patient_id,
+                    appointment_id,
+                    consultation_id
+                );
 
-            if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-                return res.status(400).json({
-                    error: "Amount must be a positive number."
-                });
+            if (!paymentReferencesValid) {
+                return;
             }
+            const numericAmount = 100; const paymentCurrency = "cad";
 
             const patientResult = await pool.query(
                 `
-                SELECT id, first_name, last_name, email
-                FROM patients
+                SELECT id, first_name, last_name, email, country_of_residence FROM patients
                 WHERE id = $1
                 `,
                 [patient_id]
@@ -11993,37 +15780,55 @@ app.post(
             }
 
             const patient = patientResult.rows[0];
+            const savedCountry = String(patient.country_of_residence || "").trim();
 
-            const paymentResult = await pool.query(
-                `
-                INSERT INTO payments (
-                    patient_id,
-                    appointment_id,
-                    consultation_id,
-                    amount,
-                    currency,
-                    payment_method,
-                    payment_provider,
-                    status,
-                    description
-                )
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                RETURNING *
-                `,
-                [
-                    patient_id,
-                    appointment_id || null,
-                    consultation_id || null,
-                    numericAmount.toFixed(2),
-                    currency.toUpperCase(),
-                    "card",
-                    "stripe",
-                    "Pending",
-                    description
-                ]
-            );
+            if (!savedCountry) {
+                return res.status(400).json({
+                    error: "Country of residence is missing. Please update your patient profile before payment."
+                });
+            }
 
-            const payment = paymentResult.rows[0];
+            const canonicalCountry =
+                normalizeCountryOfResidence(savedCountry);
+
+            if (!canonicalCountry) {
+                return res.status(400).json({
+                    error: "The saved country of residence is not recognized. Please correct your patient profile before payment."
+                });
+            }
+
+            if (canonicalCountry === "Ghana") {
+                return res.status(400).json({
+                    error: "Patients residing in Ghana must pay using MTN MoMo in GHS."
+                });
+            }
+
+            const paymentCreation = await createPaymentWithoutDuplicate([
+                patient_id,
+                appointment_id || null,
+                consultation_id || null,
+                numericAmount.toFixed(2),
+                paymentCurrency.toUpperCase(),
+                "card",
+                "stripe",
+                "Pending",
+                description
+            ]);
+
+            if (paymentCreation.duplicate) {
+                return res.status(409).json({
+                    error: "A Pending or Paid payment already exists for this appointment or consultation.",
+                    existing_payment_id: paymentCreation.existingPayment.id,
+                    existing_payment_status: paymentCreation.existingPayment.status
+                });
+            }
+
+            const payment = paymentCreation.payment;
+            stripePaymentId = payment.id;
+
+            const frontendBaseUrl = String(
+                process.env.FRANTETT_FRONTEND_URL || "https://10.0.0.63:3000"
+            ).replace(/\/+$/, "");
 
             const session = await stripe.checkout.sessions.create({
                 mode: "payment",
@@ -12031,7 +15836,7 @@ app.post(
                 line_items: [
                     {
                         price_data: {
-                            currency: currency.toLowerCase(),
+                            currency: paymentCurrency,
                             product_data: {
                                 name: "FranTett Healthcare Payment"
                             },
@@ -12051,12 +15856,14 @@ app.post(
                         : ""
                 },
                 success_url:
-                    "http://127.0.0.1:5500/pages/payment-success.html?session_id={CHECKOUT_SESSION_ID}",
+                    `${frontendBaseUrl}/payment-success.html?payment_id=${payment.id}&session_id={CHECKOUT_SESSION_ID}`,
                 cancel_url:
-                    "http://127.0.0.1:5500/pages/payment-cancel.html"
+                    `${frontendBaseUrl}/payment-cancel.html`
             });
 
-            await pool.query(
+            stripeSessionCreated = true;
+
+            const referenceUpdate = await pool.query(
                 `
                 UPDATE payments
                 SET
@@ -12066,6 +15873,12 @@ app.post(
                 `,
                 [session.id, payment.id]
             );
+            if (referenceUpdate.rowCount !== 1) {
+                throw new Error(
+                    "Stripe Checkout was created, but its payment reference was not saved to exactly one payment record."
+                );
+            }
+
 
             res.status(201).json({
                 payment_id: payment.id,
@@ -12076,8 +15889,28 @@ app.post(
         } catch (error) {
             console.error("Create Stripe Checkout session error:", error);
 
-            res.status(500).json({
-                error: "Failed to create Stripe Checkout session."
+            if (stripePaymentId !== null && !stripeSessionCreated) {
+                await pool.query(
+                    `
+                    UPDATE payments
+                    SET status = 'Failed',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = $1
+                      AND status = 'Pending'
+                    `,
+                    [stripePaymentId]
+                ).catch(updateError => {
+                    console.error(
+                        "Unable to mark failed Stripe session payment:",
+                        updateError
+                    );
+                });
+            }
+
+            return res.status(500).json({
+                error: stripeSessionCreated
+                    ? "Stripe Checkout was created, but its payment reference could not be saved. Contact support before retrying."
+                    : "Failed to create Stripe Checkout session."
             });
         }
     }
@@ -12124,20 +15957,134 @@ app.post(
 
         try {
 
-            if (event.type === "checkout.session.completed") {
-
+            if (
+                event.type === "checkout.session.completed" ||
+                event.type === "checkout.session.async_payment_succeeded" ||
+                event.type === "checkout.session.async_payment_failed"
+            ) {
                 const session = event.data.object;
-                const paymentId = session.metadata?.payment_id;
+                const metadata = session.metadata || {};
+                const rawPaymentId = metadata.payment_id;
+                const paymentId = Number(rawPaymentId);
 
-                if (!paymentId) {
+                // Invalid or missing internal payment ID: acknowledge,
+                // but never update a database record.
+                if (
+                    typeof rawPaymentId !== "string" ||
+                    rawPaymentId.trim() === "" ||
+                    !Number.isSafeInteger(paymentId) ||
+                    paymentId <= 0
+                ) {
                     console.error(
-                        "Stripe Checkout session has no FranTett payment_id:",
+                        "Stripe webhook has an invalid FranTett payment_id:",
                         session.id
                     );
 
-                    return res.status(200).json({
-                        received: true
-                    });
+                    return res.status(200).json({ received: true });
+                }
+
+                if (
+                    typeof session.id !== "string" ||
+                    session.id.trim() === "" ||
+                    session.mode !== "payment"
+                ) {
+                    console.error(
+                        "Stripe webhook has an invalid Checkout session:",
+                        session.id
+                    );
+
+                    return res.status(200).json({ received: true });
+                }
+
+                // Only retrieve a payment explicitly created for Stripe.
+                const paymentResult = await pool.query(
+                    `
+                    SELECT
+                        id,
+                        patient_id,
+                        appointment_id,
+                        consultation_id,
+                        amount,
+                        currency,
+                        payment_provider,
+                        status,
+                        provider_payment_id
+                    FROM payments
+                    WHERE id = $1
+                      AND payment_provider = 'stripe'
+                    LIMIT 1
+                    `,
+                    [paymentId]
+                );
+
+                if (paymentResult.rows.length === 0) {
+                    console.error(
+                        "Stripe payment not found for payment_id:",
+                        paymentId
+                    );
+
+                    return res.status(200).json({ received: true });
+                }
+
+                const payment = paymentResult.rows[0];
+
+                // Validate every internal record reference against the
+                // signed Checkout session metadata.
+                const metadataMatches =
+                    metadata.patient_id === String(payment.patient_id) &&
+                    metadata.appointment_id ===
+                        String(payment.appointment_id ?? "") &&
+                    metadata.consultation_id ===
+                        String(payment.consultation_id ?? "");
+
+                if (!metadataMatches) {
+                    console.error(
+                        "Stripe webhook metadata mismatch for payment:",
+                        paymentId
+                    );
+
+                    return res.status(200).json({ received: true });
+                }
+
+                const expectedAmountMinor = Math.round(
+                    Number(payment.amount) * 100
+                );
+
+                const storedCurrency =
+                    String(payment.currency || "").toUpperCase();
+
+                const sessionCurrency =
+                    String(session.currency || "").toUpperCase();
+
+                if (
+                    !Number.isFinite(Number(payment.amount)) ||
+                    !Number.isSafeInteger(expectedAmountMinor) ||
+                    !Number.isSafeInteger(session.amount_total) ||
+                    session.amount_total !== expectedAmountMinor ||
+                    storedCurrency === "" ||
+                    sessionCurrency !== storedCurrency
+                ) {
+                    console.error(
+                        "Stripe webhook amount or currency mismatch for payment:",
+                        paymentId
+                    );
+
+                    return res.status(200).json({ received: true });
+                }
+
+                // If a session ID is already stored, it must match.
+                // A NULL value is allowed for a webhook arriving before
+                // the checkout route finishes saving the session ID.
+                if (
+                    payment.provider_payment_id &&
+                    payment.provider_payment_id !== session.id
+                ) {
+                    console.error(
+                        "Stripe Checkout session ID mismatch for payment:",
+                        paymentId
+                    );
+
+                    return res.status(200).json({ received: true });
                 }
 
                 const paymentIntentId =
@@ -12145,34 +16092,126 @@ app.post(
                         ? session.payment_intent
                         : session.payment_intent?.id || null;
 
-                const result = await pool.query(
-                    `
-                    UPDATE payments
-                    SET
-                        status = 'Paid',
-                        transaction_id = COALESCE($1, transaction_id),
-                        provider_payment_id = $2,
-                        paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP),
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = $3
-                    RETURNING *
-                    `,
-                    [
-                        paymentIntentId,
-                        session.id,
-                        paymentId
-                    ]
-                );
+                let paymentStatus = null;
 
-                if (result.rows.length === 0) {
-                    console.error(
-                        "FranTett payment not found for Stripe payment_id:",
-                        paymentId
-                    );
+                if (
+                    event.type === "checkout.session.async_payment_failed" &&
+                    session.payment_status === "unpaid"
+                ) {
+                    paymentStatus = "Failed";
+                } else if (
+                    (
+                        event.type === "checkout.session.completed" ||
+                        event.type === "checkout.session.async_payment_succeeded"
+                    ) &&
+                    session.payment_status === "paid"
+                ) {
+                    paymentStatus = "Paid";
                 } else {
                     console.log(
-                        `Stripe payment ${paymentId} marked as Paid.`
+                        `Stripe payment ${paymentId} is not confirmed as paid; no status change made.`
                     );
+                }
+
+                if (paymentStatus) {
+                    // Recheck the record identity and expected values in
+                    // the UPDATE itself, so changes between SELECT and
+                    // UPDATE cannot silently redirect this payment update.
+                    // A previously Paid record cannot be downgraded.
+                    const updateResult = await pool.query(
+                        `
+                        UPDATE payments
+                        SET
+                            status = $1,
+                            transaction_id = COALESCE($2, transaction_id),
+                            provider_payment_id = $3,
+                            paid_at = CASE
+                                WHEN $1 = 'Paid'
+                                    THEN COALESCE(paid_at, CURRENT_TIMESTAMP)
+                                ELSE paid_at
+                            END,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = $4
+                          AND payment_provider = 'stripe'
+                          AND patient_id = $7
+                          AND appointment_id IS NOT DISTINCT FROM $8
+                          AND consultation_id IS NOT DISTINCT FROM $9
+                          AND amount = $5
+                          AND UPPER(currency) = UPPER($6)
+                          AND (
+                              provider_payment_id IS NULL
+                              OR provider_payment_id = $3
+                          )
+                          AND (
+                              (status IN ('Pending', 'Failed') AND $1 IN ('Pending', 'Failed', 'Paid'))
+                              OR (status = 'Paid' AND $1 = 'Paid')
+                          )
+                        RETURNING id, status
+                        `,
+                        [
+                            paymentStatus,
+                            paymentIntentId,
+                            session.id,
+                            paymentId,
+                            payment.amount,
+                            payment.currency,
+                            payment.patient_id,
+                            payment.appointment_id,
+                            payment.consultation_id
+                        ]
+                    );
+
+                    if (updateResult.rows.length === 0) {
+                        console.error(
+                            "Stripe payment update did not match the current payment record:",
+                            paymentId
+                        );
+                    } else {
+                        console.log(
+                            `Stripe payment ${paymentId} processed as ${updateResult.rows[0].status}.`
+                        );
+                        if (updateResult.rows[0].status === "Paid") {
+                            try {
+                                const guestLinkResult = await pool.query(
+                                    `
+                                    UPDATE appointment_payment_links
+                                    SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP),
+                                        updated_at = CURRENT_TIMESTAMP
+                                    WHERE payment_id = $1
+                                      AND appointment_id = $2
+                                      AND patient_id = $3
+                                    RETURNING appointment_id
+                                    `,
+                                    [paymentId, payment.appointment_id, payment.patient_id]
+                                );
+
+                                if (guestLinkResult.rows.length > 0) {
+                                    const recipientResult = await pool.query(
+                                        "SELECT email FROM patients WHERE id = $1 LIMIT 1",
+                                        [payment.patient_id]
+                                    );
+
+                                    const receiptEmail = String(recipientResult.rows[0]?.email || "").trim().toLowerCase();
+
+                                    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(receiptEmail)) {
+                                        await pool.query(
+                                            `
+                                            INSERT INTO appointment_payment_notifications
+                                                (appointment_id, payment_id, notification_type, recipient_email, status)
+                                            VALUES ($1, $2, 'Receipt', $3, 'Pending')
+                                            ON CONFLICT (payment_id, notification_type) DO NOTHING
+                                            `,
+                                            [payment.appointment_id, paymentId, receiptEmail]
+                                        );
+                                    } else {
+                                        console.error("Guest receipt not queued: missing or invalid patient email for payment:", paymentId);
+                                    }
+                                }
+                            } catch (notificationError) {
+                                console.error("Guest receipt queueing error for payment:", paymentId, notificationError.message);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -12198,26 +16237,41 @@ app.post(
    END PAYMENT API
    ========================================== */
 
-const httpsOptions = {
-    key: fs.readFileSync("./frantett-lan-key.pem"),
-    cert: fs.readFileSync("./frantett-lan.pem")
-};
+const isProduction = process.env.NODE_ENV === "production";
 
-https.createServer(
-    httpsOptions,
-    app
-).listen(
+const server = isProduction
+    ? require("http").createServer(app)
+    : https.createServer({
+        key: fs.readFileSync("./frantett-lan-key.pem"),
+        cert: fs.readFileSync("./frantett-lan.pem")
+    }, app);
+
+server.listen(
     PORT,
     "0.0.0.0",
     () => {
 
         console.log(
-            `HTTPS server running on https://localhost:${PORT}`
+            isProduction
+                ? `HTTP server running on port ${PORT} behind Render HTTPS`
+                : `HTTPS server running on https://localhost:${PORT}`
         );
+
+        // Process queued payment receipts immediately, then every 60 seconds.
+        processAppointmentPaymentReceiptQueue().catch((error) => {
+            console.error("Initial receipt worker run failed:", error.message);
+        });
+
+        const appointmentReceiptWorkerTimer = setInterval(() => {
+            processAppointmentPaymentReceiptQueue().catch((error) => {
+                console.error("Scheduled receipt worker run failed:", error.message);
+            });
+        }, 60 * 1000);
+
+        appointmentReceiptWorkerTimer.unref();
 
     }
 );
-
 
 
 
