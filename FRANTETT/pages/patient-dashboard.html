@@ -339,6 +339,20 @@
             font-size: 13px;
             font-weight: 800;
         }
+        #topAvatar {
+            cursor: pointer;
+            transition: transform 0.2s ease, box-shadow 0.2s ease;
+        }
+
+        #topAvatar:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+        }
+
+        #topAvatar:focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 3px;
+        }
 
         /* ==========================================
            CONTENT
@@ -9257,6 +9271,11 @@ header button[aria-label*="menu" i] svg {
                 <div
                     class="avatar"
                     id="topAvatar"
+                    role="button"
+                    tabindex="0"
+                    aria-label="Open My Profile"
+                    onclick="showSection('profile')"
+                    onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showSection('profile'); }"
                 >
                     PT
                 </div>
@@ -9356,7 +9375,7 @@ header button[aria-label*="menu" i] svg {
                             </span>
 
                             <div class="stat-icon">
-                                &#9633;
+                                <i class="fa-solid fa-calendar-days" aria-hidden="true"></i>
                             </div>
 
                         </div>
@@ -9380,7 +9399,7 @@ header button[aria-label*="menu" i] svg {
                             </span>
 
                             <div class="stat-icon">
-                                &#9745;
+                                <i class="fa-solid fa-stethoscope" aria-hidden="true"></i>
                             </div>
 
                         </div>
@@ -9404,7 +9423,7 @@ header button[aria-label*="menu" i] svg {
                             </span>
 
                             <div class="stat-icon">
-                                &#10003;
+                                <i class="fa-solid fa-prescription-bottle-medical" aria-hidden="true"></i>
                             </div>
 
                         </div>
@@ -9428,7 +9447,7 @@ header button[aria-label*="menu" i] svg {
                             </span>
 
                             <div class="stat-icon">
-                                &#9671;
+                                <i class="fa-solid fa-clock" aria-hidden="true"></i>
                             </div>
 
                         </div>
