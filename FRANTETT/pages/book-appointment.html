@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -250,7 +250,27 @@
             }
         }
 
-    </style>
+
+        .booking-return-wrapper {
+            margin-top: 8px;
+            text-align: center;
+        }
+
+        .booking-return-wrapper a {
+            display: inline-block;
+            background-color: #12355B;
+            color: #ffffff;
+            white-space: nowrap;
+            transition: background-color 0.2s ease, transform 0.2s ease;
+            box-shadow: 0 3px 8px rgba(18, 53, 91, 0.65);
+        }
+
+        .booking-return-wrapper a:hover {
+            background-color: #1D4B7A;
+            color: #ffffff;
+            transform: translateY(-2px);
+        }
+</style>
 <script>
     window.FRANTETT_API = (window.location.port === "5500" ? "https://" + window.location.hostname + ":3000" : window.location.origin);
 </script>    <link rel="stylesheet" href="../frantett-theme.css">
@@ -557,14 +577,6 @@ header {
     letter-spacing: -.025em !important;
 }
 
-.appointment-card > form::after {
-    content: "Choose your provider, preferred date and time, then tell us how we can help." !important;
-    display: block !important;
-    margin-bottom: 27px !important;
-    color: var(--ft-v2-muted) !important;
-    font-size: 13px !important;
-    line-height: 1.6 !important;
-}
 
 .form-row {
     display: grid !important;
@@ -842,11 +854,6 @@ header .nav-links a:hover {
         </a>
 
         <nav class="nav-links">
-
-            <a href="../index.html">
-                Home
-            </a>
-
             <a href="doctors.html">
                 Doctors
             </a>
@@ -886,7 +893,7 @@ header .nav-links a:hover {
 
             <div class="appointment-card">
 
-                
+
 
 <div class="frantett-booking-info">
 
@@ -1121,6 +1128,12 @@ header .nav-links a:hover {
                         Book Appointment
                     </button>
 
+                    <div class="booking-return-wrapper">
+                        <a id="bookingReturnLink" href="../index.html">
+                            Back to Home
+                        </a>
+                    </div>
+
 
                     <div
                         class="message"
@@ -1128,6 +1141,7 @@ header .nav-links a:hover {
                     ></div>
 
                 </form>
+
 
             </div>
 
@@ -1188,6 +1202,12 @@ async function loadPatientProfile() {
 
         if (!patient) {
             return;
+        }
+
+        const bookingReturnLink = document.getElementById("bookingReturnLink");
+        if (bookingReturnLink) {
+            bookingReturnLink.href = "/patient-dashboard.html";
+            bookingReturnLink.textContent = "Back to Dashboard";
         }
 
         const fullName = [

@@ -87,9 +87,9 @@
             Please wait while we verify your payment with the server.
         </p>
         <p id="paymentReference" style="overflow-wrap:anywhere;"></p>
-        <a id="returnLink" href="/pages/patients.html"
+        <a id="returnLink" href="/"
            style="display:inline-block;margin-top:18px;padding:12px 20px;border-radius:8px;text-decoration:none;">
-            Return to Patient Portal
+            Back to Home
         </a>
     </main>
 
@@ -110,9 +110,17 @@
             ? `https://${window.location.hostname}:3000`
             : `${window.location.protocol}//${window.location.host}`;
 
-        returnLink.href = isLiveServer
-            ? "/pages/patients.html"
-            : "/patients.html";
+        const patientSessionToken =
+            localStorage.getItem("frantett_token") ||
+            localStorage.getItem("patientToken") ||
+            localStorage.getItem("token");
+
+        returnLink.href = patientSessionToken
+            ? "/patient-dashboard.html"
+            : "/";
+        returnLink.textContent = patientSessionToken
+            ? "Back to Dashboard"
+            : "Back to Home";
 
         function showResult(title, detail, symbol) {
             heading.textContent = title;

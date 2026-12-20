@@ -110,6 +110,11 @@
             <button id="retryButton" type="button" hidden>
                 Check Payment Again
             </button>
+
+            <a id="paymentReturnLink" href="/" hidden
+               style="display:block;margin-top:18px;padding:12px 18px;border:1px solid #0b6b53;border-radius:8px;color:#0b6b53;text-decoration:none;font-weight:600;">
+                Back to Home
+            </a>
         </section>
 
         <div class="footer">
@@ -136,6 +141,11 @@
         const notice = document.getElementById("notice");
         const statusIcon = document.getElementById("statusIcon");
         const retryButton = document.getElementById("retryButton");
+        const paymentReturnLink = document.getElementById("paymentReturnLink");
+        const patientSessionToken = localStorage.getItem("patientToken");
+
+        paymentReturnLink.href = "/";
+        paymentReturnLink.textContent = "Back to Home";
 
         let verificationInProgress = false;
         let paymentConfirmed = false;
@@ -182,9 +192,14 @@
                     `${apiBase}/api/guest-payments/${encodeURIComponent(token)}` +
                     `/stripe-status?session_id=${encodeURIComponent(sessionId)}`;
 
+                const paymentHeaders = { "Accept": "application/json" };
+                if (patientSessionToken) {
+                    paymentHeaders.Authorization = `Bearer ${patientSessionToken}`;
+                }
+
                 const response = await fetch(url, {
                     method: "GET",
-                    headers: { "Accept": "application/json" }
+                    headers: paymentHeaders
                 });
 
                 const data = await response.json().catch(() => ({}));
@@ -208,6 +223,13 @@
                         "success"
                     );
                     retryButton.hidden = true;
+                    paymentReturnLink.href = data.is_matching_patient === true
+                        ? "/patient-dashboard.html"
+                        : "/";
+                    paymentReturnLink.textContent = data.is_matching_patient === true
+                        ? "Back to Dashboard"
+                        : "Back to Home";
+                    paymentReturnLink.hidden = false;
                     return;
                 }
 

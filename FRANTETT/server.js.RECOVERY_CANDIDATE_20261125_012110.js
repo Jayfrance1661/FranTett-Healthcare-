@@ -7026,6 +7026,40 @@ await client.query("COMMIT");
 // ==========================================
 // GUEST PAYMENT - GET PAYMENT DETAILS
 // ==========================================
+async function isMatchingPatientSession(req, paymentPatientId) {
+    try {
+        const authorization = String(req.get("authorization") || "");
+        const bearerMatch = authorization.match(/^Bearer\s+([^\s]+)$/i);
+
+        if (!bearerMatch) return false;
+
+        const user = await new Promise((resolve) => {
+            jwt.verify(
+                bearerMatch[1],
+                JWT_SECRET,
+                (error, decoded) => resolve(error ? null : decoded)
+            );
+        });
+
+        if (!user || user.account_type !== "patient") return false;
+
+        const sessionPatientId = Number(user.id);
+        const ownerPatientId = Number(paymentPatientId);
+
+        if (
+            !Number.isSafeInteger(sessionPatientId) ||
+            sessionPatientId <= 0 ||
+            !Number.isSafeInteger(ownerPatientId) ||
+            ownerPatientId <= 0
+        ) {
+            return false;
+        }
+
+        return sessionPatientId === ownerPatientId;
+    } catch {
+        return false;
+    }
+}
 app.get("/api/guest-payments/:token", async (req, res) => {
     try {
         const token = String(req.params.token || "").trim();
@@ -7047,6 +7081,7 @@ app.get("/api/guest-payments/:token", async (req, res) => {
                 l.id AS link_id,
                 l.expires_at,
                 p.id AS payment_id,
+                p.patient_id,
                 p.amount,
                 p.currency,
                 p.payment_provider,
@@ -7088,6 +7123,7 @@ app.get("/api/guest-payments/:token", async (req, res) => {
                 currency: String(payment.currency || "").toUpperCase(),
                 provider: payment.payment_provider,
                 status: payment.status,
+                is_matching_patient: await isMatchingPatientSession(req, payment.patient_id),
                 phone_masked: phoneMasked,
                 requires_phone_confirmation:
                     payment.payment_provider === "mtn_momo",
@@ -15719,7 +15755,8 @@ app.get("/api/guest-payments/:token/stripe-status", async (req, res) => {
 
         return res.json({
             payment_id: verifiedPayment.id,
-            status: verifiedPayment.status
+            status: verifiedPayment.status,
+            is_matching_patient: await isMatchingPatientSession(req, payment.patient_id)
         });
 
     } catch (error) {

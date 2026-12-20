@@ -160,6 +160,11 @@
                     <p class="hint">You will be redirected to Stripe's secure checkout page. Your payment will be verified by FranTett Healthcare when you return.</p>
                     <button id="stripePayButton" type="button">Continue to Secure Checkout</button>
                 </section>
+
+                <a id="paymentReturnLink" href="/"
+                   style="display:block;text-align:center;margin-top:22px;padding:12px 18px;border:1px solid #0b6b53;border-radius:8px;color:#0b6b53;text-decoration:none;font-weight:600;">
+                    Back to Home
+                </a>
             </div>
         </section>
 
@@ -186,6 +191,12 @@
         const mtnPayButton = document.getElementById("mtnPayButton");
         const mtnStatusButton = document.getElementById("mtnStatusButton");
         const stripePayButton = document.getElementById("stripePayButton");
+        const paymentReturnLink = document.getElementById("paymentReturnLink");
+
+        const patientSessionToken = localStorage.getItem("patientToken");
+
+        paymentReturnLink.href = "/";
+        paymentReturnLink.textContent = "Back to Home";
 
         let paymentProvider = "";
         let mtnRequestAttempted = false;
@@ -232,11 +243,24 @@
             }
 
             try {
+                const paymentHeaders = { "Accept": "application/json" };
+                if (patientSessionToken) {
+                    paymentHeaders.Authorization = `Bearer ${patientSessionToken}`;
+                }
+
                 const response = await fetch(
                     `${apiBase}/api/guest-payments/${encodeURIComponent(token)}`,
-                    { method: "GET", headers: { "Accept": "application/json" } }
+                    { method: "GET", headers: paymentHeaders }
                 );
                 const data = await readJson(response);
+
+                paymentReturnLink.href = data.is_matching_patient === true
+                    ? "/patient-dashboard.html"
+                    : "/";
+                paymentReturnLink.textContent = data.is_matching_patient === true
+                    ? "Back to Dashboard"
+                    : "Back to Home";
+
                 const payment = data.payment;
 
                 if (!payment) throw new Error("Payment details were not returned by the server.");

@@ -3209,6 +3209,7 @@
     box-shadow: 0 7px 22px rgba(20,65,72,.055) !important;
     overflow: hidden !important;
     transition: transform .18s ease,box-shadow .18s ease !important;
+    cursor: pointer !important;
 }
 
 #dashboardSection .stat-card:hover{
@@ -3216,9 +3217,15 @@
     box-shadow: 0 13px 28px rgba(20,65,72,.10) !important;
 }
 
+#dashboardSection .stat-card:focus-visible{
+    outline: 3px solid #168b83 !important;
+    outline-offset: 3px !important;
+}
+
 #dashboardSection .stat-card::after{
     content: "" !important;
     position: absolute !important;
+    pointer-events: none !important;
     width: 72px !important;
     height: 72px !important;
     right: -25px !important;
@@ -9366,7 +9373,7 @@ header button[aria-label*="menu" i] svg {
 
                 <div class="stats">
 
-                    <div class="stat-card">
+                    <div class="stat-card" role="button" tabindex="0" aria-label="View all appointments" onclick="showSection('appointments')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
 
                         <div class="stat-top">
 
@@ -9390,7 +9397,7 @@ header button[aria-label*="menu" i] svg {
                     </div>
 
 
-                    <div class="stat-card">
+                    <div class="stat-card" role="button" tabindex="0" aria-label="View consultations" onclick="showSection('consultations')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
 
                         <div class="stat-top">
 
@@ -9414,7 +9421,7 @@ header button[aria-label*="menu" i] svg {
                     </div>
 
 
-                    <div class="stat-card">
+                    <div class="stat-card" role="button" tabindex="0" aria-label="View prescriptions" onclick="showSection('prescriptions')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
 
                         <div class="stat-top">
 
@@ -9438,7 +9445,7 @@ header button[aria-label*="menu" i] svg {
                     </div>
 
 
-                    <div class="stat-card">
+                    <div class="stat-card" role="button" tabindex="0" aria-label="View upcoming appointments" onclick="document.getElementById('dashboardAppointments').scrollIntoView({behavior:'smooth',block:'center'})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
 
                         <div class="stat-top">
 
@@ -14220,6 +14227,8 @@ async function loadDashboardLabs(){
 
         window.ftDashboardLabRequests=Array.isArray(requests) ? requests : [];
         window.ftDashboardLabReports=Array.isArray(reports) ? reports : [];
+        window.ftLabRequests = window.ftDashboardLabRequests;
+        window.ftLabReports = window.ftDashboardLabReports;
 
         renderDashboardLabRequests();
         renderDashboardLabReports();
