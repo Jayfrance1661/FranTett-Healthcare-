@@ -66,6 +66,35 @@ const MTN_API_USER =
 const MTN_API_KEY =
     process.env.MTN_API_KEY;
 
+const MTN_CALLBACK_SECRET = process.env.MTN_CALLBACK_SECRET;
+
+if (!MTN_CALLBACK_SECRET || !/^[a-f0-9]{64}$/i.test(MTN_CALLBACK_SECRET)) {
+    throw new Error("MTN_CALLBACK_SECRET must be configured as a 64-character hexadecimal secret.");
+}
+
+function createMtnCallbackHash(referenceId) {
+    return crypto
+        .createHmac("sha256", MTN_CALLBACK_SECRET)
+        .update(referenceId)
+        .digest("hex");
+}
+
+function isValidMtnCallbackHash(referenceId, suppliedHash) {
+    const supplied = String(suppliedHash || "").trim();
+
+    if (!/^[a-f0-9]{64}$/i.test(supplied)) {
+        return false;
+    }
+
+    const expectedBuffer = Buffer.from(
+        createMtnCallbackHash(referenceId),
+        "hex"
+    );
+    const suppliedBuffer = Buffer.from(supplied, "hex");
+
+    return crypto.timingSafeEqual(expectedBuffer, suppliedBuffer);
+}
+
 
 // ==========================================
 // MTN MOMO ACCESS TOKEN
@@ -14472,7 +14501,7 @@ app.post(
 
                             "X-Reference-Id":
                                 referenceId,
-                            "X-Callback-Url": `https://frantett-healthcare.onrender.com/api/payments/mtn/callback?referenceId=${encodeURIComponent(referenceId)}`,
+                            "X-Callback-Url": `https://frantett-healthcare.onrender.com/api/payments/mtn/callback/${encodeURIComponent(referenceId)}/${createMtnCallbackHash(referenceId)}`,
 
                             "X-Target-Environment":
                                 MTN_TARGET_ENVIRONMENT,
@@ -14863,7 +14892,7 @@ app.post(
                     headers: {
                         "Authorization": `Bearer ${accessToken}`,
                         "X-Reference-Id": referenceId,
-                        "X-Callback-Url": `https://frantett-healthcare.onrender.com/api/payments/mtn/callback?referenceId=${encodeURIComponent(referenceId)}`,
+                        "X-Callback-Url": `https://frantett-healthcare.onrender.com/api/payments/mtn/callback/${encodeURIComponent(referenceId)}/${createMtnCallbackHash(referenceId)}`,
                         "X-Target-Environment": MTN_TARGET_ENVIRONMENT,
                         "Ocp-Apim-Subscription-Key": MTN_SUBSCRIPTION_KEY,
                         "Content-Type": "application/json"
@@ -15500,7 +15529,7 @@ app.post("/api/guest-payments/:token/mtn-create-request", async (req, res) => {
                     headers: {
                         "Authorization": `Bearer ${accessToken}`,
                         "X-Reference-Id": referenceId,
-                        "X-Callback-Url": `https://frantett-healthcare.onrender.com/api/payments/mtn/callback?referenceId=${encodeURIComponent(referenceId)}`,
+                        "X-Callback-Url": `https://frantett-healthcare.onrender.com/api/payments/mtn/callback/${encodeURIComponent(referenceId)}/${createMtnCallbackHash(referenceId)}`,
                         "X-Target-Environment": MTN_TARGET_ENVIRONMENT,
                         "Ocp-Apim-Subscription-Key": MTN_SUBSCRIPTION_KEY,
                         "Content-Type": "application/json"
@@ -15846,8 +15875,15 @@ app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
 const handleMtnCallback = async (req, res) => {
     try {
         const referenceId = String(
-            req.query.referenceId || ""
+            req.params.referenceId || ""
         ).trim();
+        const callbackHash = String(req.params.callbackHash || "").trim();
+
+        if (!isValidMtnCallbackHash(referenceId, callbackHash)) {
+            return res.status(401).json({
+                error: "Invalid MTN callback authentication."
+            });
+        }
 
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(referenceId)) {
             return res.status(400).json({
@@ -16088,8 +16124,8 @@ const handleMtnCallback = async (req, res) => {
     }
 };
 
-app.post("/api/payments/mtn/callback", handleMtnCallback);
-app.put("/api/payments/mtn/callback", handleMtnCallback);
+app.post("/api/payments/mtn/callback/:referenceId/:callbackHash", handleMtnCallback);
+app.put("/api/payments/mtn/callback/:referenceId/:callbackHash", handleMtnCallback);
 
 // GUEST PAYMENT - CREATE STRIPE CHECKOUT
 // ==========================================
