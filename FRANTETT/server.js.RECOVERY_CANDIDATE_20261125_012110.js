@@ -15893,6 +15893,11 @@ app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
 // Verifies notifications directly with MTN. Never trusts callback body.
 const handleMtnCallback = async (req, res) => {
     try {
+        console.log("MTN callback received.", {
+            method: req.method,
+            hasReference: Boolean(req.params.referenceId),
+            receivedAt: new Date().toISOString()
+        });
         const referenceId = String(
             req.params.referenceId || ""
         ).trim();
