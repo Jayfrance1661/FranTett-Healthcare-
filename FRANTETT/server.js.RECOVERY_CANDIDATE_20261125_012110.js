@@ -15116,19 +15116,29 @@ app.get(
                 WHEN status = 'Failed' AND $1::varchar = 'Pending' THEN 'Failed'
                 ELSE $1::varchar
             END,
-            transaction_id =
-                COALESCE($2::varchar, transaction_id),
+            transaction_id = CASE
+                WHEN $2::boolean THEN COALESCE(NULLIF(BTRIM(transaction_id), ''), NULLIF(BTRIM($3::varchar), ''))
+                ELSE transaction_id
+            END,
             paid_at = CASE WHEN status = 'Paid' OR $1::varchar = 'Paid' THEN COALESCE(paid_at, CURRENT_TIMESTAMP) ELSE paid_at END,
             updated_at =
                 CURRENT_TIMESTAMP
-        WHERE id = $3::integer AND payment_provider = 'mtn_momo'
+        WHERE id = $4::integer
+          AND patient_id = $5::integer
+          AND payment_provider = 'mtn_momo'
+          AND provider_payment_id = $6
+          AND (NOT $2::boolean OR NULLIF(BTRIM($3::varchar), '') IS NULL
+                   OR NULLIF(BTRIM(transaction_id), '') IS NULL
+                   OR BTRIM(transaction_id) = BTRIM($3::varchar))
         RETURNING *
         `,
                     [
                         localStatus,
-                        mtnData.financialTransactionId ||
-                            null,
-                        payment.id
+                        mtnStatus === "SUCCESSFUL",
+                        String(mtnData.financialTransactionId || '').trim() || null,
+                        payment.id,
+                        payment.patient_id,
+                        payment.provider_payment_id
                     ]
                 );
 
@@ -15770,25 +15780,34 @@ app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
                     WHEN status = 'Failed' AND $1::varchar = 'Pending' THEN 'Failed'
                     ELSE $1::varchar
                 END,
-                transaction_id = COALESCE($2::varchar, transaction_id),
+                transaction_id = CASE
+                    WHEN $2::boolean THEN COALESCE(NULLIF(BTRIM(transaction_id), ''), NULLIF(BTRIM($3::varchar), ''))
+                    ELSE transaction_id
+                END,
                 paid_at = CASE
                     WHEN status = 'Paid' OR $1::varchar = 'Paid'
                     THEN COALESCE(paid_at, CURRENT_TIMESTAMP)
                     ELSE paid_at
                 END,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $3
-              AND patient_id = $4
-              AND appointment_id = $5
+            WHERE id = $4
+              AND patient_id = $5
+              AND appointment_id = $6
               AND payment_provider = 'mtn_momo'
+              AND provider_payment_id = $7
+              AND (NOT $2::boolean OR NULLIF(BTRIM($3::varchar), '') IS NULL
+                   OR NULLIF(BTRIM(transaction_id), '') IS NULL
+                   OR BTRIM(transaction_id) = BTRIM($3::varchar))
             RETURNING id, status, amount, currency, paid_at
             `,
             [
                 localStatus,
-                mtnData.financialTransactionId || null,
+                mtnStatus === "SUCCESSFUL",
+                String(mtnData.financialTransactionId || '').trim() || null,
                 payment.payment_id,
                 payment.patient_id,
-                payment.appointment_id
+                payment.appointment_id,
+                payment.provider_payment_id
             ]
         );
 
@@ -15948,7 +15967,7 @@ const handleMtnCallback = async (req, res) => {
 
         // Sandbox uses EUR while patient payment records remain GHS.
         // Never settle sandbox transactions.
-        if (MTN_TARGET_ENVIRONMENT === "sandbox") {
+        if (String(MTN_TARGET_ENVIRONMENT).trim().toLowerCase() === "sandbox" || new URL(MTN_BASE_URL).hostname.toLowerCase() === "sandbox.momodeveloper.mtn.com") {
             console.log("MTN sandbox callback verified; settlement skipped.", {
                 paymentId: payment.id,
                 providerStatus: mtnStatus
@@ -16009,95 +16028,126 @@ const handleMtnCallback = async (req, res) => {
             ? String(mtnData.financialTransactionId)
             : null;
 
-        const settlementResult = await pool.query(
-            `
-            UPDATE payments
-            SET status = CASE
-                WHEN status = 'Paid' THEN 'Paid'
-                WHEN status = 'Failed' AND $1::varchar = 'Pending'
-                    THEN 'Failed'
-                ELSE $1::varchar
-            END,
-            transaction_id = COALESCE($2::varchar, transaction_id),
-            paid_at = CASE
-                WHEN status = 'Paid' OR $1::varchar = 'Paid'
-                    THEN COALESCE(paid_at, CURRENT_TIMESTAMP)
-                ELSE paid_at
-            END,
-            updated_at = CURRENT_TIMESTAMP
-            WHERE id = $3::integer
-              AND payment_provider = 'mtn_momo'
-              AND provider_payment_id = $4
-            RETURNING *
-            `,
-            [
-                newPaymentStatus,
-                transactionId,
-                payment.id,
-                referenceId
-            ]
-        );
+        const client = await pool.connect();
+        let settledPayment;
+        let discardClient = false;
 
-        if (settlementResult.rows.length !== 1) {
-            return res.status(409).json({
-                error: "Payment settlement could not be confirmed."
-            });
-        }
+        try {
+            await client.query("BEGIN");
 
-        const settledPayment = settlementResult.rows[0];
-
-        if (settledPayment.status === "Paid") {
-            await pool.query(
+            const settlementResult = await client.query(
                 `
-                UPDATE appointment_payment_links
-                SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP)
-                WHERE payment_id = $1
-                  AND patient_id = $2
-                  AND appointment_id = $3
+                UPDATE payments
+                SET status = CASE
+                    WHEN status = 'Paid' THEN 'Paid'
+                    WHEN status = 'Failed' AND $1::varchar = 'Pending'
+                        THEN 'Failed'
+                    ELSE $1::varchar
+                END,
+                transaction_id = CASE
+                    WHEN $2::boolean THEN COALESCE(NULLIF(BTRIM(transaction_id), ''), NULLIF(BTRIM($3::varchar), ''))
+                    ELSE transaction_id
+                END,
+                paid_at = CASE
+                    WHEN status = 'Paid' OR $1::varchar = 'Paid'
+                        THEN COALESCE(paid_at, CURRENT_TIMESTAMP)
+                    ELSE paid_at
+                END,
+                updated_at = CURRENT_TIMESTAMP
+                WHERE id = $4::integer
+                  AND payment_provider = 'mtn_momo'
+                  AND provider_payment_id = $5
+                  AND (NOT $2::boolean OR NULLIF(BTRIM($3::varchar), '') IS NULL
+                   OR NULLIF(BTRIM(transaction_id), '') IS NULL
+                   OR BTRIM(transaction_id) = BTRIM($3::varchar))
+                RETURNING *
                 `,
                 [
-                    settledPayment.id,
-                    settledPayment.patient_id,
-                    settledPayment.appointment_id
+                    newPaymentStatus,
+                    mtnStatus === "SUCCESSFUL",
+                    transactionId,
+                    payment.id,
+                    referenceId
                 ]
             );
 
-            const patientResult = await pool.query(
-                `
-                SELECT email
-                FROM patients
-                WHERE id = $1
-                LIMIT 1
-                `,
-                [settledPayment.patient_id]
-            );
+            if (settlementResult.rows.length !== 1) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                    error: "Payment settlement could not be confirmed."
+                });
+            }
 
-            const recipientEmail = String(
-                patientResult.rows[0]?.email || ""
-            ).trim();
+            settledPayment = settlementResult.rows[0];
 
-            if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
-                await pool.query(
+            if (settledPayment.status === "Paid") {
+                await client.query(
                     `
-                    INSERT INTO appointment_payment_notifications
-                        (
-                            appointment_id,
-                            payment_id,
-                            notification_type,
-                            recipient_email,
-                            status
-                        )
-                    VALUES ($1, $2, 'Receipt', $3, 'Pending')
-                    ON CONFLICT (payment_id, notification_type)
-                    DO NOTHING
+                    UPDATE appointment_payment_links
+                    SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP)
+                    WHERE payment_id = $1
+                      AND patient_id = $2
+                      AND appointment_id = $3
                     `,
                     [
-                        settledPayment.appointment_id,
                         settledPayment.id,
-                        recipientEmail
+                        settledPayment.patient_id,
+                        settledPayment.appointment_id
                     ]
                 );
+
+                const patientResult = await client.query(
+                    `
+                    SELECT email
+                    FROM patients
+                    WHERE id = $1
+                    LIMIT 1
+                    `,
+                    [settledPayment.patient_id]
+                );
+
+                const recipientEmail = String(
+                    patientResult.rows[0]?.email || ""
+                ).trim();
+
+                if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+                    await client.query(
+                        `
+                        INSERT INTO appointment_payment_notifications
+                            (
+                                appointment_id,
+                                payment_id,
+                                notification_type,
+                                recipient_email,
+                                status
+                            )
+                        VALUES ($1, $2, 'Receipt', $3, 'Pending')
+                        ON CONFLICT (payment_id, notification_type)
+                        DO NOTHING
+                        `,
+                        [
+                            settledPayment.appointment_id,
+                            settledPayment.id,
+                            recipientEmail
+                        ]
+                    );
+                }
             }
+
+            await client.query("COMMIT");
+        } catch (settlementError) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                discardClient = true;
+                console.error(
+                    "MTN callback rollback failed:",
+                    rollbackError.message
+                );
+            }
+            throw settlementError;
+        } finally {
+            client.release(discardClient);
         }
 
         console.log("MTN callback settlement processed.", {
