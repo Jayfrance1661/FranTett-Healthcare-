@@ -57,6 +57,15 @@ const MTN_TARGET_ENVIRONMENT =
 const MTN_REQUEST_CURRENCY =
     MTN_TARGET_ENVIRONMENT === "sandbox" ? "EUR" : "GHS";
 
+const MTN_IS_SANDBOX =
+    String(MTN_TARGET_ENVIRONMENT).trim().toLowerCase() === "sandbox" &&
+    new URL(MTN_BASE_URL).hostname.toLowerCase() === "sandbox.momodeveloper.mtn.com";
+
+const MTN_SANDBOX_SETTLEMENT_ENABLED =
+    process.env.FRANTETT_ENVIRONMENT === "preproduction" &&
+    process.env.MTN_ALLOW_SANDBOX_SETTLEMENT === "true" &&
+    MTN_IS_SANDBOX;
+
 const MTN_SUBSCRIPTION_KEY =
     process.env.MTN_SUBSCRIPTION_KEY;
 
@@ -15044,10 +15053,7 @@ app.get(
                     payment_id: payment.id
                 });
             }
-            if (
-                String(MTN_TARGET_ENVIRONMENT).trim().toLowerCase() === "sandbox" ||
-                new URL(MTN_BASE_URL).hostname.toLowerCase() === "sandbox.momodeveloper.mtn.com"
-            ) {
+            if (MTN_IS_SANDBOX && !MTN_SANDBOX_SETTLEMENT_ENABLED) {
                 return res.status(409).json({
                     error: `MTN sandbox simulation: ${mtnStatus}. No actual payment was confirmed and the local payment record was not changed.`,
                     sandbox: true,
@@ -15080,7 +15086,7 @@ app.get(
                     confirmedAmount === null ||
                     confirmedAmount !== expectedAmount ||
                     payment.currency !== "GHS" ||
-                    mtnData.currency !== "GHS"
+                    mtnData.currency !== MTN_REQUEST_CURRENCY
                 ) {
                     console.error("MTN payment amount or currency verification failed.");
 
@@ -15713,10 +15719,7 @@ app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
             });
         }
 
-        if (
-            String(MTN_TARGET_ENVIRONMENT).trim().toLowerCase() === "sandbox" ||
-            new URL(MTN_BASE_URL).hostname.toLowerCase() === "sandbox.momodeveloper.mtn.com"
-        ) {
+        if (MTN_IS_SANDBOX && !MTN_SANDBOX_SETTLEMENT_ENABLED) {
             return res.status(409).json({
                 error: `MTN sandbox simulation: ${mtnStatus}. No actual payment was confirmed and the local payment record was not changed.`,
                 sandbox: true,
@@ -15749,7 +15752,7 @@ app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
                 confirmedAmount === null ||
                 confirmedAmount !== expectedAmount ||
                 payment.currency !== "GHS" ||
-                mtnData.currency !== "GHS"
+                mtnData.currency !== MTN_REQUEST_CURRENCY
             ) {
                 console.error("MTN payment amount or currency verification failed.");
 
@@ -15972,7 +15975,7 @@ const handleMtnCallback = async (req, res) => {
 
         // Sandbox uses EUR while patient payment records remain GHS.
         // Never settle sandbox transactions.
-        if (String(MTN_TARGET_ENVIRONMENT).trim().toLowerCase() === "sandbox" || new URL(MTN_BASE_URL).hostname.toLowerCase() === "sandbox.momodeveloper.mtn.com") {
+        if (MTN_IS_SANDBOX && !MTN_SANDBOX_SETTLEMENT_ENABLED) {
             console.log("MTN sandbox callback verified; settlement skipped.", {
                 paymentId: payment.id,
                 providerStatus: mtnStatus
@@ -15999,7 +16002,7 @@ const handleMtnCallback = async (req, res) => {
         }
 
         if (String(payment.currency || "").toUpperCase() !== "GHS" ||
-            String(mtnData.currency || "").toUpperCase() !== "GHS") {
+            String(mtnData.currency || "").toUpperCase() !== MTN_REQUEST_CURRENCY) {
             return res.status(409).json({
                 error: "MTN payment currency verification failed."
             });
