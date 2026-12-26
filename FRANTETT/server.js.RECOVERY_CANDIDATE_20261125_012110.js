@@ -14817,7 +14817,8 @@ app.post(
                 normalizedPhone = "233" + normalizedPhone.slice(1);
             }
 
-            if (!/^233[25]\d{8}$/.test(normalizedPhone)) {
+            const isAllowedSandboxFailedTestNumber = MTN_SANDBOX_SETTLEMENT_ENABLED && normalizedPhone === "46733123450";
+            if (!/^233[25]\d{8}$/.test(normalizedPhone) && !isAllowedSandboxFailedTestNumber) {
                 return res.status(400).json({
                     error: "Enter a valid Ghana mobile number, such as 0241234567 or +233241234567."
                 });
@@ -15423,7 +15424,8 @@ app.post("/api/guest-payments/:token/mtn-create-request", async (req, res) => {
             normalizedPhone = "233" + normalizedPhone.slice(1);
         }
 
-        if (!/^233[25]\d{8}$/.test(normalizedPhone)) {
+        const isAllowedSandboxFailedTestNumber = MTN_SANDBOX_SETTLEMENT_ENABLED && normalizedPhone === "46733123450";
+        if (!/^233[25]\d{8}$/.test(normalizedPhone) && !isAllowedSandboxFailedTestNumber) {
             return res.status(400).json({
                 error: "Enter a valid Ghana mobile number, such as 0241234567 or +233241234567."
             });
