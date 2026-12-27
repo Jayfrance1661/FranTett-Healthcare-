@@ -5561,19 +5561,21 @@
 }
 
 /* Put view button at the far right */
-#dashboardSection #dashboardPrescriptions .ft-prescription-view-button {
-    flex:0 0 auto !important;
-    width:auto !important;
-    min-width:138px !important;
-    margin:0 0 0 auto !important;
-    padding:9px 14px !important;
-    border:1px solid #b8e2de !important;
-    border-radius:9px !important;
-    background:#f0fbf9 !important;
-    color:#17665f !important;
-    font-size:12px !important;
-    font-weight:700 !important;
-    white-space:nowrap !important;
+@media (min-width: 701px) {
+    #dashboardSection #dashboardPrescriptions .ft-prescription-view-button {
+        flex:0 0 auto !important;
+        width:auto !important;
+        min-width:120px !important;
+        margin:0 0 0 auto !important;
+        padding:7px 11px !important;
+        border:1px solid #2e8b57 !important;
+        border-radius:9px !important;
+        background:#2e8b57 !important;
+        color:#ffffff !important;
+        font-size:11px !important;
+        font-weight:700 !important;
+        white-space:nowrap !important;
+    }
 }
 
 /* Keep the old detailed content compact */
@@ -8540,10 +8542,30 @@ header button[aria-label*="menu" i] svg {
 .nav .nav-item:nth-of-type(7) .nav-icon { color: #4f46e5 !important; }
 .nav .nav-item:nth-of-type(8) .nav-icon { color: #2563eb !important; }
 </style><style id="patient-nav-compact-spacing">
-.nav .nav-item {
-    padding-top: 8px !important;
-    padding-bottom: 8px !important;
-    min-height: 38px !important;
+@media (min-width: 769px) {
+    .sidebar {
+        display: flex;
+        flex-direction: column;
+    }
+
+    .nav {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        gap: 3px;
+    }
+
+    .sidebar-bottom {
+        position: static;
+        flex-shrink: 0;
+        margin-top: auto;
+    }
+
+    .nav .nav-item {
+        padding-top: 6px !important;
+        padding-bottom: 6px !important;
+        min-height: 34px !important;
+    }
 }
 
 .nav .nav-item .nav-icon {
@@ -8553,12 +8575,19 @@ header button[aria-label*="menu" i] svg {
 .nav .nav-item.profile,
 .nav .profile-nav-item,
 .nav .nav-profile {
-    padding-top: 8px !important;
-    padding-bottom: 8px !important;
-    min-height: 38px !important;
     line-height: 20px !important;
     display: flex !important;
     align-items: center !important;
+}
+
+@media (min-width: 769px) {
+    .nav .nav-item.profile,
+    .nav .profile-nav-item,
+    .nav .nav-profile {
+        padding-top: 6px !important;
+        padding-bottom: 6px !important;
+        min-height: 34px !important;
+    }
 }
 </style>        <style id="frantett-document-upload-ui-v1">
         /* FRANTETT-DOCUMENT-UPLOAD-UI-V1 */
@@ -16850,7 +16879,6 @@ window.addEventListener("load",function(){
         </script>
 </body>
 </html>
-
 
 
 

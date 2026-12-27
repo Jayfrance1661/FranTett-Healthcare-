@@ -254,10 +254,10 @@
                 );
                 const data = await readJson(response);
 
-                paymentReturnLink.href = data.is_matching_patient === true
+                paymentReturnLink.href = data.payment?.is_matching_patient === true
                     ? "/patient-dashboard.html"
                     : "/";
-                paymentReturnLink.textContent = data.is_matching_patient === true
+                paymentReturnLink.textContent = data.payment?.is_matching_patient === true
                     ? "Back to Dashboard"
                     : "Back to Home";
 
