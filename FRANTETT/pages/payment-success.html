@@ -128,7 +128,122 @@
             icon.textContent = symbol;
         }
 
-        if (!paymentId || !/^\d+$/.test(paymentId) || !sessionId) {
+        // Registered-patient MTN MoMo verification.
+// This branch returns before the existing Stripe verification logic.
+if (params.get("provider") === "mtn_momo") {
+    returnLink.href = "/patient-dashboard.html";
+
+    if (!paymentId || !/^\d+$/.test(paymentId)) {
+        showResult(
+            "Unable to verify payment",
+            "The MTN payment reference is missing or invalid. Please check your payment history.",
+            "!"
+        );
+        return;
+    }
+
+    reference.textContent = "Payment reference: " + paymentId;
+
+    const mtnToken =
+        localStorage.getItem("patientToken") ||
+        localStorage.getItem("token");
+
+    if (!mtnToken) {
+        returnLink.style.display = "none";
+        showResult(
+            "Sign-in required",
+            "We cannot verify this MTN payment because no patient sign-in token was found. Sign in to your patient portal and check your payment history.",
+            "!"
+        );
+        return;
+    }
+
+    const mtnEndpoint =
+        `${apiBase}/api/payments/mtn/status/${encodeURIComponent(paymentId)}`;
+
+    try {
+        const response = await fetch(mtnEndpoint, {
+            method: "GET",
+            headers: {
+                "Authorization": `Bearer ${mtnToken}`,
+                "Accept": "application/json"
+            },
+            cache: "no-store"
+        });
+
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+            if (response.status === 401 || response.status === 403) {
+                showResult(
+                    "Sign-in required",
+                    "Your session may have expired, or this account is not authorised to view this payment. Sign in again and check your payment history.",
+                    "!"
+                );
+            } else {
+                showResult(
+                    "Payment status unavailable",
+                    data.error || data.message ||
+                    "The server could not verify this MTN payment. Please check your payment history.",
+                    "!"
+                );
+            }
+            return;
+        }
+
+        const mtnStatus =
+            String(data.payment?.status || "").trim().toLowerCase();
+
+        if (mtnStatus === "paid") {
+            showResult(
+                "Payment Confirmed",
+                "The server confirms that your MTN MoMo payment has been received and marked as paid.",
+                "\u2713"
+            );
+
+            returnLink.href = "/patient-dashboard.html";
+            returnLink.textContent = "Back to Dashboard";
+            returnLink.style.display = "inline-block";
+            return;
+        }
+
+        if (mtnStatus === "failed") {
+            showResult(
+                "Payment Failed",
+                "The server reports that this MTN payment failed. Please check your payment history before trying another payment.",
+                "\u2717"
+            );
+            return;
+        }
+
+        if (mtnStatus === "pending") {
+            showResult(
+                "Payment Still Processing",
+                "The server has not confirmed this MTN payment yet. Please check your payment history later. Do not make another payment until you confirm the first payment's status.",
+                "\u8987"
+            );
+            return;
+        }
+
+        showResult(
+            "Payment Status Unavailable",
+            "The server returned an unrecognised MTN payment status. Please check your payment history.",
+            "!"
+        );
+        return;
+
+    } catch (error) {
+        console.error("MTN payment verification error:", error);
+
+        showResult(
+            "Unable to Reach the Server",
+            "We could not verify this MTN payment. Check your connection and payment history. Do not pay again until you confirm the first payment's status.",
+            "!"
+        );
+        return;
+    }
+}
+if (!paymentId || !/^\d+$/.test(paymentId) || !sessionId) {
             showResult(
                 "Unable to verify payment",
                 "The payment reference is incomplete. Please return to the portal and check your payment history.",

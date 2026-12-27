@@ -7219,6 +7219,91 @@ app.get("/api/guest-payments/:token", async (req, res) => {
     }
 });
 // ==========================================
+app.get("/api/guest-payments/:token/mtn-confirmation", async (req, res) => {
+    try {
+        const token = String(req.params.token || "").trim();
+
+        if (!/^[a-f0-9]{64}$/i.test(token)) {
+            return res.status(400).json({
+                error: "Invalid payment link."
+            });
+        }
+
+        const tokenHash = crypto
+            .createHash("sha256")
+            .update(token)
+            .digest("hex");
+
+        const result = await pool.query(
+            `
+            SELECT
+                l.id AS link_id,
+                l.used_at,
+                l.expires_at,
+                p.id AS payment_id,
+                p.patient_id,
+                p.appointment_id,
+                p.amount,
+                p.currency,
+                p.payment_provider,
+                p.status,
+                p.provider_payment_id
+            FROM appointment_payment_links l
+            INNER JOIN payments p
+                ON p.id = l.payment_id
+               AND p.patient_id = l.patient_id
+               AND p.appointment_id = l.appointment_id
+            INNER JOIN appointments a
+                ON a.id = l.appointment_id
+               AND a.patient_id = l.patient_id
+            INNER JOIN patients pt
+                ON pt.id = l.patient_id
+            WHERE l.token_hash = $1
+            LIMIT 1
+            `,
+            [tokenHash]
+        );
+
+        if (result.rows.length !== 1) {
+            return res.status(404).json({
+                error: "Payment link not found."
+            });
+        }
+
+        const payment = result.rows[0];
+
+        if (
+            payment.payment_provider !== "mtn_momo" ||
+            String(payment.currency).toUpperCase() !== "GHS" ||
+            Number(payment.amount) !== 100
+        ) {
+            return res.status(400).json({
+                error: "This is not a valid MTN MoMo payment."
+            });
+        }
+
+        return res.json({
+            payment: {
+                id: payment.payment_id,
+                status: payment.status,
+                amount: payment.amount,
+                currency: String(payment.currency).toUpperCase(),
+                provider: payment.payment_provider
+            },
+            is_matching_patient: await isMatchingPatientSession(
+                req,
+                payment.patient_id
+            )
+        });
+
+    } catch (error) {
+        console.error("Guest MTN confirmation error:", error.message);
+
+        return res.status(500).json({
+            error: "Unable to verify the MTN MoMo payment."
+        });
+    }
+});
 // GET ALL APPOINTMENTS
 // STAFF ONLY
 // ==========================================
@@ -14964,11 +15049,510 @@ app.post(
    MTN MOMO - CHECK PAYMENT STATUS
    ========================================== */
 
+/* ==========================================
+   MTN MOMO - RETRY FAILED REGISTERED PAYMENT
+   ========================================== */
+
+app.post(
+    "/api/payments/mtn/retry/:id",
+    authenticateToken,
+    requirePaymentPatientAccess,
+    async (req, res) => {
+        let settlementLockClient = null;
+        const settlementLockKeys = [];
+        const settlementLocksAcquired = [];
+        let payment = null;
+        let retryPayment = null;
+        let mtnRequestAttempted = false;
+
+        try {
+            if (req.user?.account_type !== "patient") {
+                return res.status(403).json({
+                    error: "Only the registered patient can retry this payment."
+                });
+            }
+
+            const patientId = Number(req.user.id);
+            const paymentId = Number.parseInt(req.params.id, 10);
+
+            if (
+                !Number.isSafeInteger(patientId) ||
+                patientId <= 0 ||
+                !Number.isSafeInteger(paymentId) ||
+                paymentId <= 0
+            ) {
+                return res.status(400).json({
+                    error: "Invalid patient or payment ID."
+                });
+            }
+
+            if (Number(req.user.id) !== patientId) {
+                return res.status(403).json({
+                    error: "Payment access denied."
+                });
+            }
+
+            const originalResult = await pool.query(
+                `
+                SELECT
+                    p.*,
+                    a.status AS appointment_status
+                FROM payments p
+                LEFT JOIN appointments a
+                    ON a.id = p.appointment_id
+                   AND a.patient_id = p.patient_id
+                WHERE p.id = $1
+                  AND p.patient_id = $2
+                LIMIT 1
+                `,
+                [paymentId, patientId]
+            );
+
+            if (originalResult.rows.length !== 1) {
+                return res.status(404).json({
+                    error: "Payment not found."
+                });
+            }
+
+            payment = originalResult.rows[0];
+
+            if (
+                payment.appointment_id === null &&
+                payment.consultation_id === null
+            ) {
+                return res.status(400).json({
+                    error: "This payment has no valid appointment or consultation reference."
+                });
+            }
+
+            if (
+                payment.payment_provider !== "mtn_momo" ||
+                payment.currency !== "GHS"
+            ) {
+                return res.status(400).json({
+                    error: "Only Ghanaian MTN MoMo payments can be retried here."
+                });
+            }
+
+            if (payment.status !== "Failed") {
+                return res.status(409).json({
+                    error: "Only failed payments can be retried. Check the current payment status."
+                });
+            }
+
+            if (
+                payment.appointment_id !== null &&
+                String(payment.appointment_status || "").toLowerCase() === "cancelled"
+            ) {
+                return res.status(409).json({
+                    error: "This appointment has been cancelled. A payment retry is not available."
+                });
+            }
+
+            const originalAppointmentId = payment.appointment_id;
+            const originalConsultationId = payment.consultation_id;
+
+            if (originalAppointmentId !== null) {
+                settlementLockKeys.push(
+                    `frantett-payment:patient:${patientId}:appointment:${originalAppointmentId}`
+                );
+            }
+
+            if (originalConsultationId !== null) {
+                settlementLockKeys.push(
+                    `frantett-payment:patient:${patientId}:consultation:${originalConsultationId}`
+                );
+            }
+
+            settlementLockKeys.sort();
+
+            settlementLockClient = await pool.connect();
+
+            for (const lockKey of settlementLockKeys) {
+                await settlementLockClient.query(
+                    "SELECT pg_advisory_lock(hashtextextended($1, 0))",
+                    [lockKey]
+                );
+
+                settlementLocksAcquired.push(lockKey);
+            }
+
+            /*
+             * Re-read the original payment after acquiring the same
+             * session locks used by the MTN callback and status routes.
+             */
+            const lockedOriginalResult = await pool.query(
+                `
+                SELECT
+                    p.*,
+                    a.status AS appointment_status
+                FROM payments p
+                LEFT JOIN appointments a
+                    ON a.id = p.appointment_id
+                   AND a.patient_id = p.patient_id
+                WHERE p.id = $1
+                  AND p.patient_id = $2
+                LIMIT 1
+                `,
+                [paymentId, patientId]
+            );
+
+            if (lockedOriginalResult.rows.length !== 1) {
+                return res.status(404).json({
+                    error: "The original payment could not be found."
+                });
+            }
+
+            payment = lockedOriginalResult.rows[0];
+
+            if (
+                String(payment.appointment_id) !== String(originalAppointmentId) ||
+                String(payment.consultation_id) !== String(originalConsultationId)
+            ) {
+                return res.status(409).json({
+                    error: "The payment references changed. Refresh and check the payment again."
+                });
+            }
+
+            if (
+                payment.payment_provider !== "mtn_momo" ||
+                payment.currency !== "GHS" ||
+                payment.status !== "Failed"
+            ) {
+                return res.status(409).json({
+                    error: "The original payment is no longer eligible for retry."
+                });
+            }
+
+            if (
+                payment.appointment_id !== null &&
+                String(payment.appointment_status || "").toLowerCase() === "cancelled"
+            ) {
+                return res.status(409).json({
+                    error: "This appointment has been cancelled. A payment retry is not available."
+                });
+            }
+
+            const referencesValid =
+                await requirePaymentReferenceIntegrity(
+                    req,
+                    res,
+                    patientId,
+                    payment.appointment_id,
+                    payment.consultation_id
+                );
+
+            if (!referencesValid) {
+                return;
+            }
+
+            const numericAmount = Number(payment.amount);
+
+            if (
+                !Number.isFinite(numericAmount) ||
+                numericAmount <= 0 ||
+                !Number.isSafeInteger(Math.round(numericAmount * 100)) ||
+                Math.abs(
+                    numericAmount -
+                    Math.round(numericAmount * 100) / 100
+                ) > 1e-8
+            ) {
+                return res.status(400).json({
+                    error: "The original payment amount is invalid. Please contact support."
+                });
+            }
+
+            /*
+             * Do not create a second active attempt for the same
+             * appointment or consultation.
+             */
+            const activeSiblingResult = await pool.query(
+                `
+                SELECT id, status
+                FROM payments
+                WHERE patient_id = $1
+                  AND status IN ('Pending', 'Paid')
+                  AND (
+                    ($2::bigint IS NOT NULL AND appointment_id = $2)
+                    OR
+                    ($3::bigint IS NOT NULL AND consultation_id = $3)
+                  )
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                `,
+                [
+                    patientId,
+                    payment.appointment_id,
+                    payment.consultation_id
+                ]
+            );
+
+            if (activeSiblingResult.rows.length > 0) {
+                return res.status(409).json({
+                    error: "Another payment attempt is already pending or paid. Check that payment before retrying.",
+                    existing_payment_id: activeSiblingResult.rows[0].id,
+                    existing_status: activeSiblingResult.rows[0].status
+                });
+            }
+
+            const patientCountryResult = await pool.query(
+                "SELECT country_of_residence FROM patients WHERE id = $1",
+                [patientId]
+            );
+
+            if (patientCountryResult.rows.length !== 1) {
+                return res.status(404).json({
+                    error: "Patient not found."
+                });
+            }
+
+            const savedCountry = String(
+                patientCountryResult.rows[0].country_of_residence || ""
+            ).trim();
+
+            if (
+                !savedCountry ||
+                normalizeCountryOfResidence(savedCountry) !== "Ghana"
+            ) {
+                return res.status(400).json({
+                    error: "MTN MoMo payments are available only to patients residing in Ghana."
+                });
+            }
+
+            const rawPhone = String(
+                req.body?.payer_msisdn || ""
+            ).trim();
+
+            let normalizedPhone = rawPhone.replace(/[\s().-]/g, "");
+
+            if (normalizedPhone.startsWith("+")) {
+                normalizedPhone = normalizedPhone.slice(1);
+            }
+
+            if (/^0[25]\d{8}$/.test(normalizedPhone)) {
+                normalizedPhone = "233" + normalizedPhone.slice(1);
+            }
+
+            const isAllowedSandboxFailedTestNumber =
+                MTN_SANDBOX_SETTLEMENT_ENABLED &&
+                normalizedPhone === "46733123450";
+
+            if (
+                !/^233[25]\d{8}$/.test(normalizedPhone) &&
+                !isAllowedSandboxFailedTestNumber
+            ) {
+                return res.status(400).json({
+                    error: "Enter a valid Ghana mobile number, such as 0241234567 or +233241234567."
+                });
+            }
+
+            /*
+             * Obtain credentials before creating a new payment attempt.
+             * This avoids creating an orphan attempt when credentials fail.
+             */
+            const accessToken = await getMtnAccessToken();
+
+            const referenceId = crypto.randomUUID();
+
+            const retryDescription =
+                `${payment.description || "FranTett Healthcare MTN MoMo payment"} (retry of payment ${payment.id})`;
+
+            /*
+             * Create a separate Pending payment row.
+             * The original Failed payment is never modified.
+             * Save the fresh provider reference in the same INSERT,
+             * before any RequestToPay network request is attempted.
+             */
+            const newPaymentResult = await pool.query(
+                `
+                INSERT INTO payments (
+                    patient_id,
+                    appointment_id,
+                    consultation_id,
+                    amount,
+                    currency,
+                    payment_method,
+                    payment_provider,
+                    status,
+                    description,
+                    provider_payment_id
+                )
+                VALUES ($1, $2, $3, $4, 'GHS', 'mobile_money', 'mtn_momo', 'Pending', $5, $6)
+                RETURNING *
+                `,
+                [
+                    patientId,
+                    payment.appointment_id,
+                    payment.consultation_id,
+                    Math.round(numericAmount * 100) / 100,
+                    retryDescription,
+                    referenceId
+                ]
+            );
+
+            if (newPaymentResult.rows.length !== 1) {
+                throw new Error("The new MTN retry payment could not be created.");
+            }
+
+            const newPayment = newPaymentResult.rows[0];
+            retryPayment = newPayment;
+
+            const externalId =
+                `FRANTETT-${newPayment.id}-${Date.now()}`;
+
+            /*
+             * From this point onward, a network error or provider error
+             * is treated as uncertain. Never automatically create
+             * another attempt after RequestToPay may have been sent.
+             */
+            mtnRequestAttempted = true;
+
+            const mtnResponse = await fetch(
+                `${MTN_BASE_URL}/collection/v1_0/requesttopay`,
+                {
+                    signal: AbortSignal.timeout(MTN_REQUEST_TIMEOUT_MS),
+                    method: "POST",
+                    headers: {
+                        "Authorization": `Bearer ${accessToken}`,
+                        "X-Reference-Id": referenceId,
+                        "X-Callback-Url": `https://frantett-healthcare.onrender.com/api/payments/mtn/callback/${encodeURIComponent(referenceId)}/${createMtnCallbackHash(referenceId)}`,
+                        "X-Target-Environment": MTN_TARGET_ENVIRONMENT,
+                        "Ocp-Apim-Subscription-Key": MTN_SUBSCRIPTION_KEY,
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        amount: Number(newPayment.amount).toFixed(2),
+                        currency: MTN_REQUEST_CURRENCY,
+                        externalId,
+                        payer: {
+                            partyIdType: "MSISDN",
+                            partyId: normalizedPhone
+                        },
+                        payerMessage: "FranTett Healthcare payment",
+                        payeeNote: "FranTett Healthcare payment retry"
+                    })
+                }
+            );
+
+            if (!mtnResponse.ok) {
+                await logMtnProviderError(
+                    "MTN retry RequestToPay failed.",
+                    mtnResponse
+                );
+
+                return res.status(502).json({
+                    error: "The MTN payment outcome could not be confirmed. Check the new payment status before trying again.",
+                    payment_id: newPayment.id,
+                    reference_id: referenceId,
+                    status: "Pending",
+                    outcome_uncertain: true
+                });
+            }
+
+            return res.status(202).json({
+                message: "A new MTN MoMo payment request has been submitted.",
+                payment_id: newPayment.id,
+                original_payment_id: payment.id,
+                reference_id: referenceId,
+                status: "Pending",
+                outcome_uncertain: false
+            });
+
+        } catch (error) {
+            console.error(
+                mtnRequestAttempted
+                    ? "MTN retry outcome uncertain:"
+                    : "MTN retry preparation failed:",
+                error
+            );
+
+            /*
+             * If the new row exists but RequestToPay was definitely
+             * not attempted, mark only that new row Failed.
+             * If submission may have occurred, leave it Pending.
+             */
+            if (retryPayment && !mtnRequestAttempted) {
+                try {
+                    await pool.query(
+                        `
+                        UPDATE payments
+                        SET status = 'Failed',
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = $1
+                          AND patient_id = $2
+                          AND payment_provider = 'mtn_momo'
+                          AND status = 'Pending'
+                        `,
+                        [retryPayment.id, retryPayment.patient_id]
+                    );
+                } catch (updateError) {
+                    console.error(
+                        "Unable to mark unsubmitted MTN retry as Failed:",
+                        updateError
+                    );
+                }
+            }
+
+            return res.status(502).json({
+                error: mtnRequestAttempted
+                    ? "The MTN payment outcome could not be confirmed. Check the new payment status before trying again."
+                    : "Unable to prepare the MTN retry. No new MTN payment request was submitted.",
+                payment_id: retryPayment?.id || null,
+                status: mtnRequestAttempted ? "Pending" : null,
+                outcome_uncertain: mtnRequestAttempted
+            });
+
+        } finally {
+            let lockReleaseError = null;
+
+            if (settlementLockClient) {
+                for (
+                    let i = settlementLocksAcquired.length - 1;
+                    i >= 0;
+                    i--
+                ) {
+                    const lockKey = settlementLocksAcquired[i];
+
+                    try {
+                        const unlockResult =
+                            await settlementLockClient.query(
+                                "SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked",
+                                [lockKey]
+                            );
+
+                        if (unlockResult.rows[0]?.unlocked !== true) {
+                            throw new Error(
+                                "The MTN retry advisory lock was not released."
+                            );
+                        }
+
+                    } catch (unlockError) {
+                        lockReleaseError = unlockError;
+
+                        console.error(
+                            "MTN retry advisory lock release error:",
+                            unlockError
+                        );
+
+                        break;
+                    }
+                }
+
+                settlementLockClient.release(lockReleaseError || undefined);
+            }
+        }
+    }
+);
+
 app.get(
     "/api/payments/mtn/status/:id",
     authenticateToken,
     requirePaymentPatientAccess,
     async (req, res) => {
+        let settlementLockClient = null;
+        const settlementLockKeys = [];
+        const settlementLocksAcquired = [];
+
         try {
 
             /*
@@ -14991,8 +15575,56 @@ app.get(
                 });
             }
 
-            const payment =
-                paymentResult.rows[0];
+            let payment = paymentResult.rows[0];
+
+            if (payment.appointment_id !== null &&
+                payment.appointment_id !== undefined) {
+                settlementLockKeys.push(
+                    `frantett-payment:patient:${payment.patient_id}:appointment:${payment.appointment_id}`
+                );
+            }
+
+            if (payment.consultation_id !== null &&
+                payment.consultation_id !== undefined) {
+                settlementLockKeys.push(
+                    `frantett-payment:patient:${payment.patient_id}:consultation:${payment.consultation_id}`
+                );
+            }
+
+            settlementLockKeys.sort();
+
+            if (settlementLockKeys.length > 0) {
+                settlementLockClient = await pool.connect();
+
+                for (const lockKey of settlementLockKeys) {
+                    await settlementLockClient.query(
+                        "SELECT pg_advisory_lock(hashtextextended($1, 0))",
+                        [lockKey]
+                    );
+
+                    settlementLocksAcquired.push(lockKey);
+                }
+
+                const lockedPaymentResult = await settlementLockClient.query(
+                    `
+                    SELECT *
+                    FROM payments
+                    WHERE id = $1::integer
+                      AND patient_id = $2::integer
+                      AND payment_provider = 'mtn_momo'
+                    LIMIT 1
+                    `,
+                    [payment.id, payment.patient_id]
+                );
+
+                if (lockedPaymentResult.rows.length !== 1) {
+                    return res.status(404).json({
+                        error: "MTN MoMo payment not found."
+                    });
+                }
+
+                payment = lockedPaymentResult.rows[0];
+            }
 
             if (!payment.provider_payment_id) {
                 return res.status(400).json({
@@ -15093,6 +15725,47 @@ app.get(
 
                     return res.status(502).json({
                         error: "MTN payment amount or currency could not be verified. The local payment record was not changed."
+                    });
+                }
+            }
+
+            if (mtnStatus === "SUCCESSFUL") {
+                const conflictingPaymentResult = await pool.query(
+                    `
+                    SELECT id, status
+                    FROM payments
+                    WHERE patient_id = $1
+                      AND id <> $2
+                      AND status IN ('Pending', 'Paid')
+                      AND (
+                        ($3::bigint IS NOT NULL AND appointment_id = $3)
+                        OR
+                        ($4::bigint IS NOT NULL AND consultation_id = $4)
+                      )
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 1
+                    `,
+                    [
+                        payment.patient_id,
+                        payment.id,
+                        payment.appointment_id || null,
+                        payment.consultation_id || null
+                    ]
+                );
+
+                if (conflictingPaymentResult.rows.length > 0) {
+                    const conflictingPayment = conflictingPaymentResult.rows[0];
+
+                    console.error("MTN status success requires payment reconciliation.", {
+                        paymentId: payment.id,
+                        conflictingPaymentId: conflictingPayment.id,
+                        conflictingPaymentStatus: conflictingPayment.status,
+                        patientId: payment.patient_id
+                    });
+
+                    return res.status(409).json({
+                        error: "Another payment attempt is pending or already paid. This MTN result requires reconciliation.",
+                        reconciliation_required: true
                     });
                 }
             }
@@ -15214,6 +15887,40 @@ app.get(
                 error:
                     "Failed to check MTN MoMo payment status."
             });
+        } finally {
+            if (settlementLockClient) {
+                let unlockFailed = false;
+
+                for (const lockKey of settlementLocksAcquired.reverse()) {
+                    try {
+                        const unlockResult = await settlementLockClient.query(
+                            "SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked",
+                            [lockKey]
+                        );
+
+                        if (unlockResult.rows[0]?.unlocked !== true) {
+                            unlockFailed = true;
+                            console.error(
+                                "MTN status advisory lock was not released:",
+                                lockKey
+                            );
+                        }
+                    } catch (unlockError) {
+                        unlockFailed = true;
+                        console.error(
+                            "MTN status advisory lock cleanup failed:",
+                            unlockError.message
+                        );
+                        break;
+                    }
+                }
+
+                settlementLockClient.release(
+                    unlockFailed
+                        ? new Error("MTN status advisory lock cleanup failed.")
+                        : undefined
+                );
+            }
         }
     }
 );
@@ -15882,7 +16589,11 @@ app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
 
         return res.json({
             payment: updatedPayment.rows[0],
-            mtn_status: mtnStatus
+            mtn_status: mtnStatus,
+            is_matching_patient: await isMatchingPatientSession(
+                req,
+                payment.patient_id
+            )
         });
 
     } catch (error) {
@@ -15897,6 +16608,10 @@ app.get("/api/guest-payments/:token/mtn-status", async (req, res) => {
 // MTN MOMO CALLBACK RECEIVER
 // Verifies notifications directly with MTN. Never trusts callback body.
 const handleMtnCallback = async (req, res) => {
+    let settlementLockClient = null;
+    const settlementLockKeys = [];
+    const settlementLocksAcquired = [];
+
     try {
         console.log("MTN callback received.", {
             method: req.method,
@@ -15930,7 +16645,8 @@ const handleMtnCallback = async (req, res) => {
                 amount,
                 currency,
                 patient_id,
-                appointment_id
+                appointment_id,
+                consultation_id
             FROM payments
             WHERE provider_payment_id = $1
               AND payment_provider = 'mtn_momo'
@@ -15945,7 +16661,57 @@ const handleMtnCallback = async (req, res) => {
             });
         }
 
-        const payment = paymentResult.rows[0];
+        let payment = paymentResult.rows[0];
+
+        if (payment.appointment_id !== null &&
+            payment.appointment_id !== undefined) {
+            settlementLockKeys.push(
+                `frantett-payment:patient:${payment.patient_id}:appointment:${payment.appointment_id}`
+            );
+        }
+
+        if (payment.consultation_id !== null &&
+            payment.consultation_id !== undefined) {
+            settlementLockKeys.push(
+                `frantett-payment:patient:${payment.patient_id}:consultation:${payment.consultation_id}`
+            );
+        }
+
+        settlementLockKeys.sort();
+
+        if (settlementLockKeys.length > 0) {
+            settlementLockClient = await pool.connect();
+
+            for (const lockKey of settlementLockKeys) {
+                await settlementLockClient.query(
+                    "SELECT pg_advisory_lock(hashtextextended($1, 0))",
+                    [lockKey]
+                );
+
+                settlementLocksAcquired.push(lockKey);
+            }
+
+            const lockedPaymentResult = await settlementLockClient.query(
+                `
+                SELECT *
+                FROM payments
+                WHERE id = $1
+                  AND payment_provider = 'mtn_momo'
+                  AND provider_payment_id = $2
+                LIMIT 1
+                `,
+                [payment.id, referenceId]
+            );
+
+            if (lockedPaymentResult.rows.length !== 1) {
+                return res.status(404).json({
+                    error: "Payment reference not found."
+                });
+            }
+
+            payment = lockedPaymentResult.rows[0];
+        }
+
         const accessToken = await getMtnAccessToken();
 
         const mtnResponse = await fetch(
@@ -16044,6 +16810,49 @@ const handleMtnCallback = async (req, res) => {
 
         try {
             await client.query("BEGIN");
+
+            if (mtnStatus === "SUCCESSFUL") {
+                const conflictingPaymentResult = await client.query(
+                    `
+                    SELECT id, status
+                    FROM payments
+                    WHERE patient_id = $1
+                      AND id <> $2
+                      AND status IN ('Pending', 'Paid')
+                      AND (
+                        ($3::bigint IS NOT NULL AND appointment_id = $3)
+                        OR
+                        ($4::bigint IS NOT NULL AND consultation_id = $4)
+                      )
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 1
+                    `,
+                    [
+                        payment.patient_id,
+                        payment.id,
+                        payment.appointment_id || null,
+                        payment.consultation_id || null
+                    ]
+                );
+
+                if (conflictingPaymentResult.rows.length > 0) {
+                    const conflictingPayment = conflictingPaymentResult.rows[0];
+
+                    await client.query("ROLLBACK");
+
+                    console.error("MTN successful callback requires payment reconciliation.", {
+                        paymentId: payment.id,
+                        conflictingPaymentId: conflictingPayment.id,
+                        conflictingPaymentStatus: conflictingPayment.status,
+                        patientId: payment.patient_id
+                    });
+
+                    return res.status(409).json({
+                        error: "Another payment attempt is pending or already paid. This MTN result requires reconciliation.",
+                        reconciliation_required: true
+                    });
+                }
+            }
 
             const settlementResult = await client.query(
                 `
@@ -16181,6 +16990,40 @@ const handleMtnCallback = async (req, res) => {
         return res.status(503).json({
             error: "MTN callback could not be processed."
         });
+    } finally {
+        if (settlementLockClient) {
+            let unlockFailed = false;
+
+            for (const lockKey of settlementLocksAcquired.reverse()) {
+                try {
+                    const unlockResult = await settlementLockClient.query(
+                        "SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked",
+                        [lockKey]
+                    );
+
+                    if (unlockResult.rows[0]?.unlocked !== true) {
+                        unlockFailed = true;
+                        console.error(
+                            "MTN callback advisory lock was not released:",
+                            lockKey
+                        );
+                    }
+                } catch (unlockError) {
+                    unlockFailed = true;
+                    console.error(
+                        "MTN callback advisory lock cleanup failed:",
+                        unlockError.message
+                    );
+                    break;
+                }
+            }
+
+            settlementLockClient.release(
+                unlockFailed
+                    ? new Error("MTN callback advisory lock cleanup failed.")
+                    : undefined
+            );
+        }
     }
 };
 

@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -147,7 +147,7 @@
                 <section id="mtnSection" class="section" hidden>
                     <h2>Pay with MTN MoMo</h2>
                     <label for="payerPhone">MTN Ghana mobile number</label>
-                    <input id="payerPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0241234567" maxlength="20">
+                    <input id="payerPhone" type="tel" inputmode="tel" autocomplete="tel" maxlength="20">
                     <p class="hint">Enter the number that should receive the MTN MoMo payment approval prompt. Confirm that the number is correct before continuing.</p>
                     <div class="button-stack">
                         <button id="mtnPayButton" type="button">Request MTN MoMo Payment</button>
@@ -310,10 +310,158 @@
             }
         }
 
+        let mtnPollingActive = false;
+        let mtnPollingStartedAt = 0;
+        let mtnPollTimer = null;
+
+        function stopMtnPolling() {
+            mtnPollingActive = false;
+
+            if (mtnPollTimer !== null) {
+                clearTimeout(mtnPollTimer);
+                mtnPollTimer = null;
+            }
+        }
+
+        function scheduleMtnPoll() {
+            if (!mtnPollingActive || mtnPollTimer !== null) return;
+
+            const elapsed = Date.now() - mtnPollingStartedAt;
+            const remaining = 180000 - elapsed;
+
+            if (remaining <= 0) {
+                stopMtnPolling();
+                showNotice(
+                    "Automatic checking has timed out. Your payment may still be processing. Use Check Payment Status before taking any further action.",
+                    "warning"
+                );
+                return;
+            }
+
+            mtnPollTimer = setTimeout(() => {
+                mtnPollTimer = null;
+                checkMtnPaymentStatus(true);
+            }, Math.min(5000, remaining));
+        }
+
+        async function checkMtnPaymentStatus(isAutomatic = false) {
+            if (statusCheckInProgress) {
+                if (mtnPollingActive && mtnPollTimer === null) {
+                    scheduleMtnPoll();
+                }
+                return;
+            }
+
+            statusCheckInProgress = true;
+            mtnStatusButton.disabled = true;
+
+            if (!isAutomatic) {
+                showNotice("Checking the MTN MoMo payment status...", "info");
+            }
+
+            let shouldScheduleNext = false;
+
+            try {
+                const response = await fetch(
+                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}/mtn-status`,
+                    {
+                        method: "GET",
+                        headers: { "Accept": "application/json" }
+                    }
+                );
+
+                const data = await response.json().catch(() => ({}));
+
+                if (!response.ok) {
+                    if ([400, 404, 409].includes(response.status)) {
+                        stopMtnPolling();
+                        showNotice(
+                            data.error || "The payment status cannot currently be checked. Please contact support.",
+                            "warning"
+                        );
+                        return;
+                    }
+
+                    showNotice(
+                        (data.error || "The payment status service is temporarily unavailable.") +
+                        (isAutomatic ? " Automatic checking will try again." : " Please try again shortly."),
+                        "warning"
+                    );
+
+                    shouldScheduleNext = isAutomatic && mtnPollingActive;
+                    return;
+                }
+
+                const payment = data.payment || {};
+                const status = String(payment.status || "").trim();
+                document.getElementById("paymentStatus").textContent =
+                    status || "Unknown";
+
+                if (status.toLowerCase() === "paid") {
+                    stopMtnPolling();
+                    mtnPayButton.hidden = true;
+                    mtnStatusButton.hidden = true;
+
+                    showNotice(
+                        "Payment confirmed. Redirecting to your payment confirmation...",
+                        "success"
+                    );
+
+                    window.location.assign(
+                        `/guest-payment-success.html?token=${encodeURIComponent(token)}&provider=mtn_momo`
+                    );
+                    return;
+                }
+
+                if (status.toLowerCase() === "failed") {
+                    stopMtnPolling();
+                    mtnPayButton.hidden = true;
+                    mtnStatusButton.hidden = true;
+
+                    showNotice(
+                        "The payment is marked as failed. Please contact support before making another payment.",
+                        "error"
+                    );
+                    return;
+                }
+
+                showNotice(
+                    "The payment is still pending. Approve the MTN MoMo prompt on your phone. Do not submit another request.",
+                    "warning"
+                );
+
+                shouldScheduleNext = isAutomatic && mtnPollingActive;
+
+            } catch {
+                showNotice(
+                    "Unable to check the payment status right now. Do not submit another MTN request.",
+                    "warning"
+                );
+
+                shouldScheduleNext = isAutomatic && mtnPollingActive;
+
+            } finally {
+                statusCheckInProgress = false;
+                mtnStatusButton.disabled = false;
+
+                if (shouldScheduleNext) {
+                    scheduleMtnPoll();
+                }
+            }
+        }
+
+        function startMtnPolling() {
+            stopMtnPolling();
+            mtnPollingActive = true;
+            mtnPollingStartedAt = Date.now();
+            checkMtnPaymentStatus(true);
+        }
+
         mtnPayButton.addEventListener("click", async () => {
             if (mtnRequestAttempted) return;
 
             const payerPhone = document.getElementById("payerPhone").value.trim();
+
             if (!payerPhone) {
                 showNotice("Enter the Ghana MTN mobile number that should receive the payment request.", "warning");
                 return;
@@ -321,14 +469,21 @@
 
             mtnRequestAttempted = true;
             mtnPayButton.disabled = true;
-            showNotice("Submitting your MTN MoMo request. Please wait and do not submit another request.", "info");
+
+            showNotice(
+                "Submitting your MTN MoMo request. Please wait and do not submit another request.",
+                "info"
+            );
 
             try {
                 const response = await fetch(
                     `${apiBase}/api/guest-payments/${encodeURIComponent(token)}/mtn-create-request`,
                     {
                         method: "POST",
-                        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Accept": "application/json"
+                        },
                         body: JSON.stringify({ payer_msisdn: payerPhone })
                     }
                 );
@@ -336,81 +491,53 @@
                 const data = await response.json().catch(() => ({}));
 
                 if (!response.ok) {
-                    if (response.status === 400 && !data.reference_exists && !data.outcome_uncertain) {
+                    if (
+                        response.status === 400 &&
+                        !data.reference_exists &&
+                        !data.outcome_uncertain
+                    ) {
                         mtnRequestAttempted = false;
                         mtnPayButton.disabled = false;
-                        showNotice(data.error || "Please check the mobile number and try again.", "error");
+
+                        showNotice(
+                            data.error || "Please check the mobile number and try again.",
+                            "error"
+                        );
                         return;
                     }
 
                     mtnStatusButton.hidden = false;
+
                     showNotice(
                         (data.error || "The payment request could not be confirmed.") +
-                        " Do not submit another MTN request. Use Check Payment Status first.",
+                        " Do not submit another MTN request. Check the payment status first.",
                         "warning"
                     );
                     return;
                 }
 
                 mtnStatusButton.hidden = false;
+
                 showNotice(
-                    "Your MTN MoMo request was accepted. Check your phone and approve the payment prompt. Then select Check Payment Status.",
+                    "Your MTN MoMo request was accepted. Approve the payment prompt on your phone. We will check the payment automatically.",
                     "success"
                 );
+
+                startMtnPolling();
+
             } catch {
                 mtnStatusButton.hidden = false;
+
                 showNotice(
-                    "We could not confirm the request outcome. Do not submit another MTN request. Check your payment status before taking further action.",
+                    "We could not confirm the request outcome. Do not submit another MTN request. Check the payment status before taking further action.",
                     "warning"
                 );
             }
         });
 
-        mtnStatusButton.addEventListener("click", async () => {
-            if (statusCheckInProgress) return;
-            statusCheckInProgress = true;
-            mtnStatusButton.disabled = true;
-            showNotice("Checking the MTN MoMo payment status...", "info");
-
-            try {
-                const response = await fetch(
-                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}/mtn-status`,
-                    { method: "GET", headers: { "Accept": "application/json" } }
-                );
-                const data = await response.json().catch(() => ({}));
-
-                if (!response.ok) {
-                    showNotice(data.error || "Unable to check the payment status. Please try again later.", "warning");
-                    return;
-                }
-
-                const payment = data.payment || {};
-                const status = String(payment.status || data.mtn_status || "Pending");
-                document.getElementById("paymentStatus").textContent = status;
-
-                if (status.toLowerCase() === "paid" || String(data.mtn_status).toUpperCase() === "SUCCESSFUL") {
-                    showNotice("Payment confirmed. Your MTN MoMo payment has been received.", "success");
-                    mtnPayButton.hidden = true;
-                    mtnStatusButton.hidden = true;
-                    return;
-                }
-
-                if (status.toLowerCase() === "failed" || String(data.mtn_status).toUpperCase() === "FAILED") {
-                    showNotice("MTN reports that this payment failed. Please contact support before making another payment.", "error");
-                    mtnPayButton.hidden = true;
-                    mtnStatusButton.hidden = true;
-                    return;
-                }
-
-                showNotice("The payment is still pending. If you received an MTN prompt, approve it and check again shortly. Do not submit another request.", "warning");
-            } catch {
-                showNotice("Unable to check the payment status right now. Please try again later. Do not submit another MTN request.", "warning");
-            } finally {
-                statusCheckInProgress = false;
-                mtnStatusButton.disabled = false;
-            }
+        mtnStatusButton.addEventListener("click", () => {
+            checkMtnPaymentStatus(false);
         });
-
         stripePayButton.addEventListener("click", async () => {
             stripePayButton.disabled = true;
             showNotice("Preparing secure Stripe checkout...", "info");

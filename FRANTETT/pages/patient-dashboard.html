@@ -10561,7 +10561,7 @@ header button[aria-label*="menu" i] svg {
                 <div style="font-size:12px;font-weight:800;letter-spacing:1px;text-transform:uppercase;opacity:.65;">
                     MTN Mobile Money
                 </div>
-                <h3 style="margin:5px 0 0;">Complete Your Payment</h3>
+                <h3 id="mtnPaymentModalTitle" style="margin:5px 0 0;">Complete Your Payment</h3>
             </div>
 
             <button
@@ -10842,6 +10842,9 @@ header button[aria-label*="menu" i] svg {
 
         let activeMtnPaymentId = null;
         let activeMtnPaymentHasReference = false;
+        let activeMtnPaymentRetry = false;
+        let activeMtnAppointmentId = null;
+        const uncertainMtnRetryPaymentIds = new Set();
         let mtnResumeInFlight = false;
         let mtnStatusInFlight = false;
         let stripeResumeInFlight = false;
@@ -11745,12 +11748,23 @@ function appointmentHTML(
             (paymentProvider === "stripe" && paymentCurrency === "cad")
         );
 
+    const canRetryMtnAppointmentPayment =
+        paymentStatus.toLowerCase() === "failed" &&
+        paymentProvider === "mtn_momo" &&
+        paymentCurrency === "ghs" &&
+        Number.isSafeInteger(paymentId) &&
+        paymentId > 0 &&
+        appointmentStatus.toLowerCase() !== "cancelled" &&
+        !uncertainMtnRetryPaymentIds.has(paymentId);
+
     const appointmentPaymentActionLabel =
-        paymentProvider === "mtn_momo" && hasMtnReference
-            ? "Check Payment"
-            : paymentProvider === "stripe" && hasMtnReference
-                ? "Resume Payment"
-                : "Pay Now";
+        canRetryMtnAppointmentPayment
+            ? "Retry MTN Payment"
+            : paymentProvider === "mtn_momo" && hasMtnReference
+                ? "Check Payment"
+                : paymentProvider === "stripe" && hasMtnReference
+                    ? "Resume Payment"
+                    : "Pay Now";
     const primaryAction =
         isConfirmed
             ? `
@@ -11875,7 +11889,7 @@ function appointmentHTML(
                         </button>
                     ` : ""}
 
-                    ${canResumeAppointmentPayment ? `
+                    ${canResumeAppointmentPayment || canRetryMtnAppointmentPayment ? `
                         <button
                             type="button"
                             class="view-link"
@@ -11902,7 +11916,7 @@ function appointmentHTML(
 
                     ${primaryAction}
 
-                    ${canResumeAppointmentPayment ? `
+                    ${canResumeAppointmentPayment || canRetryMtnAppointmentPayment ? `
                         <button
                             type="button"
                             class="ft-mobile-primary-action"
@@ -14033,28 +14047,44 @@ function switchPatientVideoFocus() {
             const appointmentStatus =
                 String(appointment.status || "").trim().toLowerCase();
 
-            const eligible =
-                paymentStatus === "pending" &&
+            const validPaymentId =
                 Number.isSafeInteger(paymentId) &&
-                paymentId > 0 &&
+                paymentId > 0;
+
+            const appointmentNotCancelled =
                 appointmentStatus !== "cancelled";
 
-            if (!eligible) {
-                alert("This appointment is not eligible for payment resumption.");
-                return;
+            if (
+                provider === "mtn_momo" &&
+                currency === "ghs" &&
+                validPaymentId &&
+                appointmentNotCancelled
+            ) {
+                if (paymentStatus === "failed") {
+                    openMtnPaymentModal(appointmentId, {
+                        retryMode: true
+                    });
+                    return;
+                }
+
+                if (paymentStatus === "pending") {
+                    openMtnPaymentModal(appointmentId);
+                    return;
+                }
             }
 
-            if (provider === "mtn_momo" && currency === "ghs") {
-                openMtnPaymentModal(appointmentId);
-                return;
-            }
-
-            if (provider === "stripe" && currency === "cad") {
+            if (
+                provider === "stripe" &&
+                currency === "cad" &&
+                paymentStatus === "pending" &&
+                validPaymentId &&
+                appointmentNotCancelled
+            ) {
                 resumeStripeAppointmentPayment(appointmentId);
                 return;
             }
 
-            alert("This payment provider and currency combination is not supported.");
+            alert("This appointment is not eligible for payment resumption or retry.");
         }
 
 
@@ -14271,7 +14301,7 @@ function switchPatientVideoFocus() {
         }
 
 
-        function openMtnPaymentModal(appointmentId) {
+        function openMtnPaymentModal(appointmentId, options = {}) {
             const appointment = appointments.find(
                 item => Number(item.id) === Number(appointmentId)
             );
@@ -14280,6 +14310,8 @@ function switchPatientVideoFocus() {
                 alert("Appointment details could not be found. Please refresh the dashboard.");
                 return;
             }
+
+            const retryMode = options && options.retryMode === true;
 
             const paymentStatus =
                 String(appointment.payment_status || "").trim().toLowerCase();
@@ -14297,20 +14329,36 @@ function switchPatientVideoFocus() {
                 appointment.has_provider_reference === 1 ||
                 String(appointment.has_provider_reference).toLowerCase() === "true";
 
+            const expectedStatus = retryMode ? "failed" : "pending";
+
             if (
-                paymentStatus !== "pending" ||
+                paymentStatus !== expectedStatus ||
                 provider !== "mtn_momo" ||
                 currency !== "ghs" ||
-                !Number.isInteger(paymentId) ||
+                !Number.isSafeInteger(paymentId) ||
                 paymentId <= 0 ||
-                String(appointment.status || "").toLowerCase() === "cancelled"
+                String(appointment.status || "").trim().toLowerCase() === "cancelled"
             ) {
-                alert("This appointment is not eligible for MTN payment resumption.");
+                alert(
+                    retryMode
+                        ? "This appointment is not eligible for an MTN payment retry."
+                        : "This appointment is not eligible for MTN payment resumption."
+                );
+                return;
+            }
+
+            const modal =
+                document.getElementById("mtnPaymentResumeModal");
+
+            if (!modal) {
+                alert("The MTN payment window could not be opened.");
                 return;
             }
 
             activeMtnPaymentId = paymentId;
-            activeMtnPaymentHasReference = hasReference;
+            activeMtnPaymentRetry = retryMode;
+            activeMtnPaymentHasReference = retryMode ? false : hasReference;
+            activeMtnAppointmentId = Number(appointment.id);
 
             const amount = Number(appointment.payment_amount);
 
@@ -14325,17 +14373,27 @@ function switchPatientVideoFocus() {
             document.getElementById("mtnPayerMsisdn").value =
                 patient && patient.phone ? patient.phone : "";
 
-            const modal =
-                document.getElementById("mtnPaymentResumeModal");
+            const title =
+                document.getElementById("mtnPaymentModalTitle");
 
-            if (!modal) {
-                alert("The MTN payment window could not be opened.");
-                return;
+            const submitButton =
+                document.getElementById("mtnPaymentSubmitButton");
+
+            if (title) {
+                title.textContent = retryMode
+                    ? "Retry MTN Payment"
+                    : "Complete Your Payment";
+            }
+
+            if (submitButton) {
+                submitButton.textContent = retryMode
+                    ? "Retry MTN Payment"
+                    : "Send MTN Prompt";
             }
 
             modal.style.display = "flex";
 
-            if (hasReference) {
+            if (activeMtnPaymentHasReference) {
                 setMtnPaymentMessage(
                     "An MTN payment request already exists. Check its status before taking any further action.",
                     "warning"
@@ -14347,7 +14405,9 @@ function switchPatientVideoFocus() {
                 });
             } else {
                 setMtnPaymentMessage(
-                    "Enter your Ghana mobile number to request an MTN payment prompt.",
+                    retryMode
+                        ? "Enter your Ghana mobile number to create a new MTN payment attempt. Do not submit another attempt if the outcome becomes uncertain."
+                        : "Enter your Ghana mobile number to request an MTN payment prompt.",
                     "info"
                 );
 
@@ -14360,11 +14420,22 @@ function switchPatientVideoFocus() {
 
 
         function closeMtnPaymentModal() {
+            if (mtnResumeInFlight || mtnStatusInFlight) {
+                return;
+            }
+
             const modal =
                 document.getElementById("mtnPaymentResumeModal");
 
             if (modal) {
                 modal.style.display = "none";
+            }
+
+            const phoneInput =
+                document.getElementById("mtnPayerMsisdn");
+
+            if (phoneInput) {
+                phoneInput.value = "";
             }
         }
 
@@ -14373,6 +14444,8 @@ function switchPatientVideoFocus() {
             if (!activeMtnPaymentId || mtnResumeInFlight) {
                 return;
             }
+
+            const retryMode = activeMtnPaymentRetry === true;
 
             if (activeMtnPaymentHasReference) {
                 setMtnPaymentMessage(
@@ -14404,7 +14477,16 @@ function switchPatientVideoFocus() {
                 return;
             }
 
-            const paymentId = activeMtnPaymentId;
+            const paymentId = Number(activeMtnPaymentId);
+            const appointmentId = Number(activeMtnAppointmentId);
+
+            if (!Number.isSafeInteger(paymentId) || paymentId <= 0) {
+                setMtnPaymentMessage(
+                    "The payment record is invalid. Refresh your dashboard before continuing.",
+                    "error"
+                );
+                return;
+            }
 
             mtnResumeInFlight = true;
 
@@ -14414,13 +14496,69 @@ function switchPatientVideoFocus() {
             });
 
             setMtnPaymentMessage(
-                "Sending your MTN payment request. Please wait...",
+                retryMode
+                    ? "Preparing your new MTN payment attempt. Please wait..."
+                    : "Sending your MTN payment request. Please wait...",
                 "info"
             );
 
+            const activateStatusCheck = async (nextPaymentId) => {
+                activeMtnPaymentId = nextPaymentId;
+                activeMtnPaymentRetry = false;
+                activeMtnPaymentHasReference = true;
+
+                try {
+                    await loadAppointments();
+
+                    const refreshedAppointment = appointments.find(
+                        item => Number(item.id) === appointmentId
+                    );
+
+                    if (
+                        refreshedAppointment &&
+                        Number(refreshedAppointment.payment_id) === nextPaymentId
+                    ) {
+                        activeMtnPaymentId =
+                            Number(refreshedAppointment.payment_id);
+                    }
+                } catch (refreshError) {
+                    console.error(
+                        "MTN retry appointment refresh error:",
+                        refreshError
+                    );
+                }
+
+                setMtnPaymentButtons({
+                    submitDisabled: true,
+                    checkDisabled: false
+                });
+            };
+
+            const blockUncertainRetry = (message) => {
+                uncertainMtnRetryPaymentIds.add(paymentId);
+
+                activeMtnPaymentRetry = false;
+                activeMtnPaymentHasReference = true;
+
+                setMtnPaymentButtons({
+                    submitDisabled: true,
+                    checkDisabled: true
+                });
+
+                setMtnPaymentMessage(
+                    message ||
+                    "We could not confirm whether the retry was submitted. Do not submit another retry. Refresh your appointments and contact support if the payment status remains unclear.",
+                    "warning"
+                );
+            };
+
             try {
+                const endpoint = retryMode
+                    ? `/api/payments/mtn/retry/${paymentId}`
+                    : `/api/payments/mtn/resume/${paymentId}`;
+
                 const response = await apiFetch(
-                    `/api/payments/mtn/resume/${paymentId}`,
+                    endpoint,
                     {
                         method: "POST",
                         body: JSON.stringify({
@@ -14437,6 +14575,129 @@ function switchPatientVideoFocus() {
                     data = {};
                 }
 
+                /*
+                 * FAILED PAYMENT RETRY
+                 *
+                 * A retry creates a new payment record.
+                 * Never treat the original Failed record as
+                 * the new payment attempt.
+                 */
+                if (retryMode) {
+                    const returnedPaymentId = Number(data.payment_id);
+                    const validReturnedPaymentId =
+                        Number.isSafeInteger(returnedPaymentId) &&
+                        returnedPaymentId > 0;
+
+                    const existingPaymentId =
+                        Number(data.existing_payment_id);
+
+                    const validExistingPaymentId =
+                        Number.isSafeInteger(existingPaymentId) &&
+                        existingPaymentId > 0;
+
+                    /*
+                     * Another Pending or Paid attempt already exists.
+                     * Switch to that record instead of creating a duplicate.
+                     */
+                    if (
+                        response.status === 409 &&
+                        validExistingPaymentId
+                    ) {
+                        await activateStatusCheck(existingPaymentId);
+
+                        setMtnPaymentMessage(
+                            "Another payment attempt already exists for this appointment. Check the status of that payment before taking further action.",
+                            "warning"
+                        );
+
+                        return;
+                    }
+
+                    /*
+                     * The server may have submitted the request to MTN
+                     * but could not confirm the outcome.
+                     */
+                    if (
+                        data.outcome_uncertain === true ||
+                        response.status === 502
+                    ) {
+                        if (validReturnedPaymentId) {
+                            await activateStatusCheck(returnedPaymentId);
+
+                            setMtnPaymentMessage(
+                                "The MTN request outcome is uncertain. Check the status of this new payment attempt before taking any further action. Do not submit another retry.",
+                                "warning"
+                            );
+                        } else {
+                            blockUncertainRetry(
+                                data.error ||
+                                "The retry outcome is uncertain, and the new payment record could not be identified. Do not submit another retry. Refresh your appointments and contact support if the status remains unclear."
+                            );
+                        }
+
+                        return;
+                    }
+
+                    /*
+                     * A successful retry must return the ID of
+                     * the newly created payment record.
+                     */
+                    if (response.ok) {
+                        if (!validReturnedPaymentId) {
+                            blockUncertainRetry(
+                                "The server accepted the retry response but did not return a valid new payment ID. Do not submit another retry. Refresh your appointments and contact support."
+                            );
+
+                            return;
+                        }
+
+                        await activateStatusCheck(returnedPaymentId);
+
+                        setMtnPaymentMessage(
+                            "Your new MTN payment request was accepted. Approve the prompt on your phone, then select Check Status. Acceptance does not mean the payment is completed. Do not submit another retry.",
+                            "success"
+                        );
+
+                        return;
+                    }
+
+                    /*
+                     * Definite preparation/validation failure:
+                     * no new MTN attempt was submitted.
+                     * Keep the original Failed payment retryable.
+                     */
+                    if (data.outcome_uncertain !== true) {
+                        activeMtnPaymentRetry = true;
+                        activeMtnPaymentHasReference = false;
+
+                        setMtnPaymentButtons({
+                            submitDisabled: false,
+                            checkDisabled: true
+                        });
+
+                        setMtnPaymentMessage(
+                            data.error ||
+                            data.message ||
+                            `The retry could not be prepared (${response.status}). You may correct the issue and try again.`,
+                            "error"
+                        );
+
+                        return;
+                    }
+
+                    blockUncertainRetry(
+                        data.error ||
+                        "The retry outcome could not be confirmed. Do not submit another retry. Refresh your appointments and contact support if the payment status remains unclear."
+                    );
+
+                    return;
+                }
+
+                /*
+                 * EXISTING PENDING PAYMENT RESUME FLOW
+                 *
+                 * Keep the existing resume behaviour unchanged.
+                 */
                 if (
                     data.requires_status_check ||
                     data.existing_reference ||
@@ -14514,11 +14775,64 @@ function switchPatientVideoFocus() {
                 );
 
             } catch (error) {
-                console.error("MTN payment resume error:", error);
+                console.error("MTN payment submission error:", error);
 
-                // A network failure may occur after the server has
-                // already submitted the request to MTN. Do not retry
-                // automatically or risk creating a duplicate charge.
+                if (retryMode) {
+                    /*
+                     * A network error does not prove that the server
+                     * failed to submit the retry. Refresh appointments
+                     * to look for a newly created payment record.
+                     */
+                    let discoveredNewPayment = false;
+
+                    try {
+                        await loadAppointments();
+
+                        const refreshedAppointment = appointments.find(
+                            item => Number(item.id) === appointmentId
+                        );
+
+                        const refreshedPaymentId =
+                            Number(
+                                refreshedAppointment &&
+                                refreshedAppointment.payment_id
+                            );
+
+                        if (
+                            Number.isSafeInteger(refreshedPaymentId) &&
+                            refreshedPaymentId > 0 &&
+                            refreshedPaymentId !== paymentId
+                        ) {
+                            await activateStatusCheck(refreshedPaymentId);
+
+                            setMtnPaymentMessage(
+                                "A new payment attempt was found after the connection error. Check its status before taking further action. Do not submit another retry.",
+                                "warning"
+                            );
+
+                            discoveredNewPayment = true;
+                        }
+                    } catch (refreshError) {
+                        console.error(
+                            "MTN retry recovery refresh error:",
+                            refreshError
+                        );
+                    }
+
+                    if (!discoveredNewPayment) {
+                        blockUncertainRetry(
+                            "We could not confirm whether the retry reached the payment provider. Do not submit another retry. Refresh your appointments and contact support if the payment status remains unclear. " +
+                            (error.message || "")
+                        );
+                    }
+
+                    return;
+                }
+
+                /*
+                 * Existing Pending resume: preserve the original
+                 * protection against duplicate payment requests.
+                 */
                 activeMtnPaymentHasReference = true;
 
                 setMtnPaymentButtons({
@@ -14537,13 +14851,13 @@ function switchPatientVideoFocus() {
             }
         }
 
-
         async function checkMtnPaymentStatus() {
             if (!activeMtnPaymentId || mtnStatusInFlight) {
                 return;
             }
 
             const paymentId = activeMtnPaymentId;
+            let redirectToMtnSuccessPage = false;
 
             mtnStatusInFlight = true;
 
@@ -14607,8 +14921,10 @@ function switchPatientVideoFocus() {
                         "success"
                     );
 
+                    redirectToMtnSuccessPage = true;
                     return;
                 }
+
 
                 if (status === "failed") {
                     setMtnPaymentButtons({
@@ -14675,8 +14991,14 @@ function switchPatientVideoFocus() {
                         checkDisabled: false
                     });
                 }
+                if (redirectToMtnSuccessPage) {
+                    window.location.assign(
+                        `/payment-success.html?payment_id=${encodeURIComponent(paymentId)}&provider=mtn_momo`
+                    );
+                }
             }
         }
+
 
 
         /* ==========================================
@@ -16528,8 +16850,6 @@ window.addEventListener("load",function(){
         </script>
 </body>
 </html>
-
-
 
 
 

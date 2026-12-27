@@ -135,6 +135,7 @@
         const params = new URLSearchParams(window.location.search);
         const token = params.get("token") || "";
         const sessionId = params.get("session_id") || "";
+        const provider = params.get("provider") || "stripe";
 
         const heading = document.getElementById("heading");
         const message = document.getElementById("message");
@@ -163,8 +164,11 @@
         async function verifyPayment() {
             if (verificationInProgress || paymentConfirmed) return;
 
-            if (!/^[a-f0-9]{64}$/i.test(token) ||
-                !/^cs_[A-Za-z0-9_]+$/.test(sessionId)) {
+            if (
+                !/^[a-f0-9]{64}$/i.test(token) ||
+                !["stripe", "mtn_momo"].includes(provider) ||
+                (provider === "stripe" && !/^cs_[A-Za-z0-9_]+$/.test(sessionId))
+            ) {
                 heading.textContent = "Unable to Verify Payment";
                 message.textContent =
                     "The payment return information is missing or invalid.";
@@ -183,14 +187,17 @@
 
             heading.textContent = "Verifying Your Payment";
             message.textContent =
-                "Please wait while FranTett Healthcare checks the payment with Stripe.";
+                provider === "mtn_momo"
+                    ? "Please wait while FranTett Healthcare verifies your MTN MoMo payment."
+                    : "Please wait while FranTett Healthcare checks the payment with Stripe.";
             statusIcon.textContent = "…";
             showNotice("Checking payment status securely...", "info");
 
             try {
-                const url =
-                    `${apiBase}/api/guest-payments/${encodeURIComponent(token)}` +
-                    `/stripe-status?session_id=${encodeURIComponent(sessionId)}`;
+                const url = provider === "mtn_momo"
+                    ? `${apiBase}/api/guest-payments/${encodeURIComponent(token)}/mtn-confirmation`
+                    : `${apiBase}/api/guest-payments/${encodeURIComponent(token)}` +
+                      `/stripe-status?session_id=${encodeURIComponent(sessionId)}`;
 
                 const paymentHeaders = { "Accept": "application/json" };
                 if (patientSessionToken) {
@@ -210,7 +217,7 @@
                     );
                 }
 
-                const status = String(data.status || "").toLowerCase();
+                const status = String(provider === "mtn_momo" ? (data.payment || {}).status || "" : data.status || "").toLowerCase();
 
                 if (status === "paid") {
                     paymentConfirmed = true;
@@ -233,14 +240,28 @@
                     return;
                 }
 
+                if (provider === "mtn_momo" && status === "failed") {
+                    heading.textContent = "Payment Failed";
+                    message.textContent =
+                        "The MTN MoMo payment is marked as failed. No successful payment has been confirmed.";
+                    statusIcon.textContent = "!";
+                    showNotice(
+                        "The payment is marked as failed. Please contact support before attempting another payment.",
+                        "error"
+                    );
+                    retryButton.hidden = true;
+                    return;
+                }
                 heading.textContent = "Payment Not Yet Confirmed";
                 message.textContent =
-                    "Stripe has not yet confirmed a completed payment.";
+                    provider === "mtn_momo"
+                        ? "The MTN MoMo payment has not yet been confirmed as paid."
+                        : "Stripe has not yet confirmed a completed payment.";
                 statusIcon.textContent = "!";
                 showNotice(
                     "Your payment status is currently " +
-                    (data.status || "pending") +
-                    ". If you have just completed checkout, wait briefly and check again. Do not pay again while the transaction is being verified.",
+                    (provider === "mtn_momo" ? ((data.payment || {}).status || "pending") : (data.status || "pending")) +
+                    ". If you have just completed payment, wait briefly and check again. Do not pay again while the transaction is being verified.",
                     "warning"
                 );
                 showRetry();
