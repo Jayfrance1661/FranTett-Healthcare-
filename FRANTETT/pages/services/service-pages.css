@@ -402,3 +402,115 @@ img { display: block; max-width: 100%; }
         animation-duration: .01ms !important;
     }
 }
+/* Next service navigation */
+.service-next-section {
+    padding: 0 0 64px;
+}
+
+.service-next-card {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    width: 100%;
+    padding: 26px 30px;
+    background: #FFFFFF;
+    border: 1px solid var(--border);
+    border-left: 5px solid #237A57;
+    border-radius: 16px;
+    box-shadow: 0 5px 20px rgba(13, 68, 59, .07);
+    color: var(--primary-dark);
+    text-decoration: none;
+    transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
+}
+
+.service-next-card:hover {
+    transform: translateY(-3px);
+    box-shadow: var(--shadow);
+    border-color: #237A57;
+}
+
+.service-next-card:focus-visible {
+    outline: 3px solid #237A57;
+    outline-offset: 4px;
+}
+
+.service-next-kicker {
+    flex: 0 0 150px;
+    color: #237A57;
+    font-size: .75rem;
+    font-weight: 700;
+    letter-spacing: .09em;
+}
+
+.service-next-content {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.service-next-title {
+    color: var(--primary);
+    font-size: 1.25rem;
+    font-weight: 700;
+}
+
+.service-next-description {
+    color: var(--text);
+    line-height: 1.6;
+}
+
+.service-next-arrow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: #237A57;
+    color: #FFFFFF;
+    font-size: 1.5rem;
+    transition: transform .2s ease;
+}
+
+.service-next-card:hover .service-next-arrow {
+    transform: translateX(4px);
+}
+
+@media (max-width: 640px) {
+    .service-next-section {
+        padding-bottom: 44px;
+    }
+
+    .service-next-card {
+        flex-wrap: wrap;
+        gap: 12px;
+        padding: 21px 18px;
+    }
+
+    .service-next-kicker {
+        flex: 1 0 100%;
+        font-size: .68rem;
+    }
+
+    .service-next-content {
+        min-width: 0;
+    }
+
+    .service-next-title {
+        font-size: 1.1rem;
+    }
+
+    .service-next-description {
+        font-size: .9rem;
+    }
+
+    .service-next-arrow {
+        flex: 0 0 36px;
+        width: 36px;
+        height: 36px;
+        font-size: 1.25rem;
+    }
+}
