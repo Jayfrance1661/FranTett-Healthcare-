@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -1203,78 +1203,6 @@
                 </div>
 
 
-                <div class="doctor-card-body">
-
-                    <div class="doctor-detail">
-
-                        <span class="doctor-detail-label">
-                            Status
-                        </span>
-
-
-                        <span class="doctor-detail-value">
-
-                            <span
-                                class="doctor-status ${
-                                    active
-                                        ? "status-active"
-                                        : "status-inactive"
-                                }"
-                            >
-                                ${escapeHtml(status)}
-                            </span>
-
-                        </span>
-
-                    </div>
-
-
-                    ${
-                        doctor.email
-                            ? `
-
-                                <div class="doctor-detail">
-
-                                    <span class="doctor-detail-label">
-                                        Email
-                                    </span>
-
-                                    <span class="doctor-detail-value">
-                                        ${escapeHtml(
-                                            doctor.email
-                                        )}
-                                    </span>
-
-                                </div>
-
-                              `
-                            : ""
-                    }
-
-
-                    ${
-                        doctor.phone
-                            ? `
-
-                                <div class="doctor-detail">
-
-                                    <span class="doctor-detail-label">
-                                        Phone
-                                    </span>
-
-                                    <span class="doctor-detail-value">
-                                        ${escapeHtml(
-                                            doctor.phone
-                                        )}
-                                    </span>
-
-                                </div>
-
-                              `
-                            : ""
-                    }
-
-                </div>
 
 <div class="doctor-actions">
 
